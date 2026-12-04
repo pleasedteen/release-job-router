@@ -1,0 +1,11 @@
+{
+  "case": "eu-orders-demo",
+  "customer": "acme-gmbh",
+  "lines": [
+    {"sku": "SKU-1001", "qty": 2, "unit_price": "19.90"},
+    {"sku": "SKU-2002", "qty": 1, "unit_price": "49.00"}
+  ],
+  "currency": "EUR",
+  "ship_to": "DE-BERLIN",
+  "note": "fixture used for drills; rule version is injected by the platform"
+}

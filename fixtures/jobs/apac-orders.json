@@ -1,0 +1,10 @@
+{
+  "case": "apac-orders-demo",
+  "customer": "sakura-trading",
+  "lines": [
+    {"sku": "SKU-3003", "qty": 5, "unit_price": "9.50"}
+  ],
+  "currency": "JPY",
+  "ship_to": "JP-TOKYO",
+  "requires_manual_review": true
+}

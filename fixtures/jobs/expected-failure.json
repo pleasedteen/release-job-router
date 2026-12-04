@@ -1,0 +1,5 @@
+{
+  "case": "expected-failure-demo",
+  "fail_generation": true,
+  "comment": "job is expected to fail at generation; used to show failure handling"
+}

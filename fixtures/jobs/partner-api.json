@@ -1,0 +1,8 @@
+{
+  "case": "partner-api-demo",
+  "partner_id": "P-778",
+  "event": "order.created",
+  "order_ref": "EXT-2026-0001",
+  "amount": "120.00",
+  "currency": "USD"
+}

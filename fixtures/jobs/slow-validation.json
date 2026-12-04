@@ -1,0 +1,5 @@
+{
+  "case": "slow-validation-demo",
+  "comment": "validation deliberately delayed; pair with accept --val-delay-ms 4000",
+  "lines": [{"sku": "SKU-9009", "qty": 1, "unit_price": "100.00"}]
+}

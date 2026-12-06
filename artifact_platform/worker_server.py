@@ -92,6 +92,14 @@ class WorkerState:
         self.calls = 0
         self.current_call: str | None = None
         self.sleeping = False
+        # Registry of calls this instance has served (or is serving).  A
+        # dispatcher that loses its peer can poll this to *adopt* the result
+        # of a call still running on this surviving instance instead of
+        # re-dispatching the same step (which would execute it twice).
+        self._reg_lock = threading.Lock()
+        self._records: dict[str, dict[str, Any]] = {}
+        self._order: list[str] = []
+        self.max_records = 80
 
     def status(self) -> dict[str, Any]:
         return {
@@ -105,6 +113,47 @@ class WorkerState:
             "sleeping": self.sleeping,
         }
 
+    # -- call registry -----------------------------------------------------
+    def begin_call(self, step: str, job_id: str, version: str) -> str:
+        key = f"{step}:{job_id}"
+        record = {
+            "key": key, "step": step, "job_id": job_id, "version": version,
+            "instance": self.instance, "started_at": time.time(),
+            "finished_at": None, "status": "running",
+            "body": None, "error": None,
+        }
+        with self._reg_lock:
+            self._records[key] = record
+            self._order.append(key)
+            while len(self._order) > self.max_records:
+                old = self._order.pop(0)
+                self._records.pop(old, None)
+        return key
+
+    def end_call(self, key: str, status: str, body: dict[str, Any] | None = None,
+                 error: str | None = None) -> None:
+        with self._reg_lock:
+            record = self._records.get(key)
+            if record is None:
+                return
+            record["status"] = status  # done | error
+            record["finished_at"] = time.time()
+            if body is not None:
+                record["body"] = body
+            if error is not None:
+                record["error"] = error
+
+    def call_records(self, job_id: str | None = None,
+                     step: str | None = None) -> list[dict[str, Any]]:
+        with self._reg_lock:
+            records = [dict(self._records[k]) for k in self._order
+                       if k in self._records]
+        if job_id:
+            records = [r for r in records if r["job_id"] == job_id]
+        if step:
+            records = [r for r in records if r["step"] == step]
+        return records
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "artifact-worker"
@@ -113,17 +162,33 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet
         pass
 
-    def _send(self, code: int, body: Any) -> None:
+    def _send(self, code: int, body: Any) -> bool:
         data = json.dumps(body, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return True
+        except OSError:
+            # The calling dispatcher may have been killed while the call was
+            # still running.  The outcome is already recorded in the call
+            # registry (and the artifact is atomically on disk), so a broken
+            # reply socket must not disturb the worker or its state.
+            return False
 
     def do_GET(self):
-        if self.path == "/health":
+        from urllib.parse import parse_qs, urlparse
+
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
             return self._send(200, self.state.status())
+        if parsed.path == "/calls":
+            q = parse_qs(parsed.query)
+            job_id = q.get("job_id", [None])[0]
+            step = q.get("step", [None])[0]
+            return self._send(200, {"calls": self.state.call_records(job_id, step)})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -172,14 +237,18 @@ class Handler(BaseHTTPRequestHandler):
         job_id = req.get("job_id", "?")
         version = req.get("version")
         st.current_call = f"generate:{job_id}"
+        key = st.begin_call("generation", job_id, version)
         try:
             if st.loaded_version != version:
-                return self._send(409, {"error": (
-                    f"version mismatch: loaded {st.loaded_version!r}, "
-                    f"required {version!r} -- dispatcher must load first")})
+                err = (f"version mismatch: loaded {st.loaded_version!r}, "
+                       f"required {version!r} -- dispatcher must load first")
+                st.end_call(key, "error", error=err)
+                return self._send(409, {"error": err})
             st.calls += 1
             if req.get("fail"):
-                return self._send(500, {"error": "generation forced failure"})
+                err = "generation forced failure"
+                st.end_call(key, "error", error=err)
+                return self._send(500, {"error": err})
             payload = req.get("payload")
             attempt = int(req.get("attempt", 1))
             time.sleep(max(0, int(req.get("delay_ms", 0))) / 1000.0)
@@ -193,11 +262,18 @@ class Handler(BaseHTTPRequestHandler):
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
-            return self._send(200, {
+            resp = {
                 "instance": st.instance, "service": st.service,
                 "version": version, "load_count": st.load_count,
                 "artifact_path": path, "result": result,
-            })
+            }
+            # Record the settled outcome BEFORE replying: if the dispatcher is
+            # gone the survivor can adopt this exact result from /calls.
+            st.end_call(key, "done", body=resp)
+            return self._send(200, resp)
+        except Exception as exc:
+            st.end_call(key, "error", error=f"{type(exc).__name__}: {exc}")
+            raise
         finally:
             st.current_call = None
 
@@ -207,31 +283,41 @@ class Handler(BaseHTTPRequestHandler):
         job_id = req.get("job_id", "?")
         version = req.get("version")
         st.current_call = f"validate:{job_id}"
+        key = st.begin_call("validation", job_id, version)
         try:
             if st.loaded_version != version:
-                return self._send(409, {"error": (
-                    f"version mismatch: loaded {st.loaded_version!r}, "
-                    f"required {version!r} -- dispatcher must load first")})
+                err = (f"version mismatch: loaded {st.loaded_version!r}, "
+                       f"required {version!r} -- dispatcher must load first")
+                st.end_call(key, "error", error=err)
+                return self._send(409, {"error": err})
             st.calls += 1
             if req.get("fail"):
-                return self._send(500, {"error": "validation forced failure"})
+                err = "validation forced failure"
+                st.end_call(key, "error", error=err)
+                return self._send(500, {"error": err})
             artifact_path = req.get("artifact_path")
             with open(artifact_path, "r", encoding="utf-8") as fh:
                 artifact = json.load(fh)
             if artifact.get("rule_version") != version:
-                return self._send(422, {"error": (
-                    f"artifact was generated under {artifact.get('rule_version')!r}, "
-                    f"bound version is {version!r}")})
+                err = (f"artifact was generated under {artifact.get('rule_version')!r}, "
+                       f"bound version is {version!r}")
+                st.end_call(key, "error", error=err)
+                return self._send(422, {"error": err})
             payload = req.get("payload")
             attempt = int(req.get("attempt", 1))
             time.sleep(max(0, int(req.get("delay_ms", 0))) / 1000.0)
             result = _compute("validator", version, payload, attempt)
             result["artifact_digest"] = artifact["artifact"]["digest"]
-            return self._send(200, {
+            resp = {
                 "instance": st.instance, "service": st.service,
                 "version": version, "load_count": st.load_count,
                 "result": result,
-            })
+            }
+            st.end_call(key, "done", body=resp)
+            return self._send(200, resp)
+        except Exception as exc:
+            st.end_call(key, "error", error=f"{type(exc).__name__}: {exc}")
+            raise
         finally:
             st.current_call = None
 

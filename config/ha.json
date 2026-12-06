@@ -1,0 +1,23 @@
+{
+  "api_port": 9300,
+  "dispatcher_ports": {
+    "ha-a": 9300,
+    "ha-b": 9301
+  },
+  "dispatcher_threads": 2,
+  "heartbeat_stale_seconds": 3.0,
+  "reload_seconds": 0.15,
+  "entrypoints": [
+    {"id": "eu-orders", "name": "EU orders intake", "initial_version": "v1"},
+    {"id": "us-orders", "name": "US orders intake", "initial_version": "v1"},
+    {"id": "apac-orders", "name": "APAC orders intake", "initial_version": "v1"},
+    {"id": "internal-batch", "name": "Internal batch intake", "initial_version": "v1"},
+    {"id": "partner-api", "name": "Partner API intake", "initial_version": "v1"}
+  ],
+  "instances": [
+    {"key": "generator-a", "service": "generator", "port": 9111},
+    {"key": "generator-b", "service": "generator", "port": 9112},
+    {"key": "validator-a", "service": "validator", "port": 9211},
+    {"key": "validator-b", "service": "validator", "port": 9212}
+  ]
+}

@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local lab runtime state (databases, artifacts, logs)
+.run/
+.run-ha/
+/tmp/artifact-platform-ha*

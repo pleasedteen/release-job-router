@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     val_version_used      TEXT,
     gen_instance          TEXT,
     val_instance          TEXT,
+    gen_dispatcher       TEXT,
+    val_dispatcher       TEXT,
     gen_load_performed    INTEGER,
     val_load_performed    INTEGER,
     artifact_path         TEXT,
@@ -85,6 +87,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     error                 TEXT,
     created_at            REAL NOT NULL,
     updated_at            REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dispatchers (
+    id            TEXT PRIMARY KEY,   -- stable scheduler identity (--name)
+    pid           INTEGER,
+    name          TEXT,
+    api_port      INTEGER,
+    started_at    REAL NOT NULL,
+    heartbeat_at  REAL NOT NULL,
+    status        TEXT NOT NULL        -- alive|stopped
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -98,7 +110,15 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_entrypoint ON jobs(entrypoint_id);
 CREATE INDEX IF NOT EXISTS idx_round_eps_round ON round_entrypoints(round_id);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_jobs_running ON jobs(generation_state, validation_state);
 """
+
+# Columns added after the original single-dispatcher schema; applied to old
+# databases in init_db so an existing .run/platform.db keeps working.
+JOB_MIGRATION_COLUMNS = {
+    "gen_dispatcher": "TEXT",
+    "val_dispatcher": "TEXT",
+}
 
 
 def now() -> float:
@@ -108,8 +128,15 @@ def now() -> float:
 def connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    # Set the busy timeout before any pragma that may take a write lock, so two
+    # scheduler processes starting at the same instant wait for each other's
+    # initial WAL setup instead of immediately raising "database is locked".
     conn.execute("PRAGMA busy_timeout=10000")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        time.sleep(0.2)
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=FULL")
     return conn
 
@@ -154,6 +181,10 @@ def init_db(path: str, entrypoints: Iterable[dict[str, Any]], reset: bool = Fals
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+        for col, decl in JOB_MIGRATION_COLUMNS.items():
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
         conn.execute("BEGIN IMMEDIATE")
         existing = {
             row["id"]: row["current_version"]
@@ -227,3 +258,72 @@ def rewind_incomplete_steps(path: str, logger=None) -> dict[str, int]:
     if logger and (counts["generation"] or counts["validation"]):
         logger("recovered in-flight steps: {}".format(counts))
     return counts
+
+
+# ---------------------------------------------------------------------------
+# Dual-dispatcher registry
+#
+# Every scheduler process registers under a stable id (the --name).  It renews
+# heartbeat_at once per second.  A peer whose heartbeat is older than the
+# stale threshold (or which marked itself 'stopped') is considered dead and its
+# 'running' steps are reconciled by the survivor's reaper.
+# ---------------------------------------------------------------------------
+
+def register_dispatcher(path: str, dispatcher_id: str, pid: int,
+                        api_port: int | None) -> None:
+    t = now()
+    with tx(path) as conn:
+        conn.execute(
+            """INSERT INTO dispatchers(id, pid, name, api_port, started_at,
+                                       heartbeat_at, status)
+               VALUES (?,?,?,?,?,?, 'alive')
+               ON CONFLICT(id) DO UPDATE SET
+                   pid=excluded.pid, name=excluded.name,
+                   api_port=excluded.api_port, started_at=excluded.started_at,
+                   heartbeat_at=excluded.heartbeat_at, status='alive'""",
+            (dispatcher_id, pid, dispatcher_id, api_port, t, t),
+        )
+        event(conn, "dispatcher_started",
+              {"id": dispatcher_id, "pid": pid, "api_port": api_port})
+
+
+def heartbeat_dispatcher(path: str, dispatcher_id: str) -> None:
+    with tx(path) as conn:
+        conn.execute(
+            "UPDATE dispatchers SET heartbeat_at=?, status='alive' WHERE id=?",
+            (now(), dispatcher_id),
+        )
+
+
+def mark_dispatcher_stopped(path: str, dispatcher_id: str) -> None:
+    try:
+        with tx(path) as conn:
+            conn.execute(
+                "UPDATE dispatchers SET status='stopped', heartbeat_at=? WHERE id=?",
+                (now(), dispatcher_id),
+            )
+    except sqlite3.Error:
+        pass
+
+
+def list_dispatchers(path: str) -> list[dict[str, Any]]:
+    with read(path) as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM dispatchers ORDER BY started_at")]
+
+
+def dispatcher_liveness(path: str, stale_seconds: float) -> dict[str, dict[str, Any]]:
+    """Return id -> row for every registered dispatcher with a derived alive flag."""
+    t = now()
+    out: dict[str, dict[str, Any]] = {}
+    with read(path) as conn:
+        rows = conn.execute("SELECT * FROM dispatchers").fetchall()
+    for r in rows:
+        row = dict(r)
+        row["alive"] = (
+            row["status"] != "stopped"
+            and row["heartbeat_at"] is not None
+            and t - float(row["heartbeat_at"]) <= stale_seconds
+        )
+        out[row["id"]] = row
+    return out

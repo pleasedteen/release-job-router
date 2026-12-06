@@ -19,17 +19,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from . import control, db
 
 LEASE_SECONDS = 120.0
+HEARTBEAT_INTERVAL = 1.0
+STALE_SECONDS = 3.0
+REAPER_INTERVAL = 0.5
+INSTANCE_LOST_GRACE = 1.0
 
 
 class Instance:
@@ -72,27 +77,157 @@ class Instance:
         self.last_health = None
         return None
 
+    def call_records(self, job_id: str | None = None,
+                     step: str | None = None) -> list[dict[str, Any]] | None:
+        """Fetch the worker's call registry. None when the instance is unreachable."""
+        query = []
+        if job_id:
+            query.append(f"job_id={quote(job_id)}")
+        if step:
+            query.append(f"step={quote(step)}")
+        path = "/calls" + ("?" + "&".join(query) if query else "")
+        try:
+            code, body = self.request("GET", path, timeout=5.0)
+        except (urllib.error.URLError, OSError, TimeoutError):
+            return None
+        if code != 200:
+            return None
+        return body.get("calls", [])
+
+
+# ---------------------------------------------------------------------------
+# Guarded result committers
+#
+# Every result confirmation goes through a compare-and-set UPDATE that only
+# wins while the step is still 'running'.  Exactly one caller (the original
+# dispatcher's HTTP return, or a peer reaper adopting the worker registry
+# record) can confirm a step; a late response from an old/dead call hits zero
+# rows and is recorded as 'late_result_ignored' instead of overwriting the
+# confirmed state or the merged result.  Artifact files themselves are written
+# atomically by the worker under a per-job path and are pure functions of
+# (job, bound version, payload), so a duplicate write is byte-identical.
+# ---------------------------------------------------------------------------
+
+def commit_generation_result(
+    db_path: str, job_id: str, *, version: str, instance_key: str,
+    load_performed: bool, artifact_path: str, result: dict[str, Any],
+    dispatcher_id: str, adopted: bool = False,
+) -> bool:
+    with db.tx(db_path) as conn:
+        cur = conn.execute(
+            """UPDATE jobs SET generation_state='completed', gen_version_used=?,
+                   gen_instance=?, gen_load_performed=?, artifact_path=?,
+                   result=?, gen_lease_until=NULL, status='generated',
+                   updated_at=?
+               WHERE id=? AND generation_state='running'""",
+            (version, instance_key, 1 if load_performed else 0, artifact_path,
+             json.dumps(result, ensure_ascii=False), db.now(), job_id),
+        )
+        if cur.rowcount != 1:
+            db.event(conn, "late_result_ignored", {
+                "job_id": job_id, "step": "generation", "version": version,
+                "instance": instance_key, "caller": dispatcher_id,
+                "adopted": adopted,
+            })
+            return False
+        db.event(conn, "generated", {
+            "job_id": job_id, "version": version, "instance": instance_key,
+            "dispatcher": dispatcher_id, "adopted": adopted,
+        })
+        if adopted:
+            db.event(conn, "step_adopted", {
+                "job_id": job_id, "step": "generation", "version": version,
+                "instance": instance_key, "adopter": dispatcher_id,
+            })
+        return True
+
+
+def commit_validation_result(
+    db_path: str, job_id: str, *, version: str, instance_key: str,
+    load_performed: bool, validation_result: dict[str, Any],
+    dispatcher_id: str, adopted: bool = False,
+) -> bool:
+    with db.tx(db_path) as conn:
+        row = conn.execute("SELECT result FROM jobs WHERE id=?", (job_id,)).fetchone()
+        generation = db.json_load(row["result"]) if row else None
+        merged = {"generation": generation, "validation": validation_result}
+        cur = conn.execute(
+            """UPDATE jobs SET validation_state='completed', val_version_used=?,
+                   val_instance=?, val_load_performed=?, result=?,
+                   val_lease_until=NULL, status='completed', updated_at=?
+               WHERE id=? AND validation_state='running'""",
+            (version, instance_key, 1 if load_performed else 0,
+             json.dumps(merged, ensure_ascii=False), db.now(), job_id),
+        )
+        if cur.rowcount != 1:
+            db.event(conn, "late_result_ignored", {
+                "job_id": job_id, "step": "validation", "version": version,
+                "instance": instance_key, "caller": dispatcher_id,
+                "adopted": adopted,
+            })
+            return False
+        db.event(conn, "validated", {
+            "job_id": job_id, "version": version, "instance": instance_key,
+            "dispatcher": dispatcher_id, "adopted": adopted,
+        })
+        if adopted:
+            db.event(conn, "step_adopted", {
+                "job_id": job_id, "step": "validation", "version": version,
+                "instance": instance_key, "adopter": dispatcher_id,
+            })
+        return True
+
 
 class Dispatcher:
     def __init__(self, db_path: str, instances: list[Instance],
-                 threads: int = 3, poll: float = 0.1):
+                 threads: int = 3, poll: float = 0.1,
+                 dispatcher_id: str | None = None, api_port: int | None = None,
+                 stale_seconds: float = STALE_SECONDS):
         self.db_path = db_path
         self.instances = instances
         self.threads = threads
         self.poll = poll
+        # Stable identity shared with the dispatchers registry.  Two scheduler
+        # processes against one DB must use distinct ids (the lab passes
+        # --name ha-a / ha-b); a restart of the same named process reuses it.
+        self.dispatcher_id = dispatcher_id or f"dispatcher-{os.getpid()}"
+        self.api_port = api_port
+        self.stale_seconds = stale_seconds
         self.stop = threading.Event()
         self.workers: list[threading.Thread] = []
+        self.reaper_thread: threading.Thread | None = None
+        self.heartbeat_thread: threading.Thread | None = None
         self.log_lock = threading.Lock()
         self._last_load_for: dict[str, bool] = {}
         # (service, version) -> set of instance keys that refused to load it.
         self._rejected: dict[tuple[str, str], set[str]] = {}
         self._rejected_lock = threading.Lock()
+        # Steps this process has claimed and is currently driving.  The reaper
+        # uses this to tell its own live calls apart from rows left by a
+        # previous incarnation of the same dispatcher id.
+        self._inflight: set[tuple[str, str]] = set()
+        self._inflight_lock = threading.Lock()
+        # (step, job_id) -> first time an orphaned step's instance looked gone.
+        self._lost_since: dict[tuple[str, str], float] = {}
 
     # -- logging -----------------------------------------------------------
     def log(self, msg: str, **fields: Any) -> None:
-        entry = {"ts": db.now(), "msg": msg, **fields}
+        entry = {"ts": db.now(), "msg": msg, "dispatcher": self.dispatcher_id,
+                 "pid": os.getpid(), **fields}
         with self.log_lock:
             print(json.dumps(entry, ensure_ascii=False), flush=True)
+
+    def _mark_inflight(self, kind: str, job_id: str, active: bool) -> None:
+        key = (kind, job_id)
+        with self._inflight_lock:
+            if active:
+                self._inflight.add(key)
+            else:
+                self._inflight.discard(key)
+
+    def _is_inflight(self, kind: str, job_id: str) -> bool:
+        with self._inflight_lock:
+            return (kind, job_id) in self._inflight
 
 
     # -- scheduler ---------------------------------------------------------
@@ -118,56 +253,63 @@ class Dispatcher:
             # executed.  _execute increments the counter at the point of the
             # actual call instead.
             state_col = "generation_state" if kind == "generation" else "validation_state"
-            conn.execute(
-                f"UPDATE jobs SET {state_col}='running', status=?, updated_at=?"
-                " WHERE id=?",
-                ("generating" if kind == "generation" else "validating",
-                 t, row["id"]),
-            )
-            fresh = conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
-            return dict(fresh)
+            owner_col = "gen_dispatcher" if kind == "generation" else "val_dispatcher"
+            # The claim is conditional on the row still being pending inside
+            # the BEGIN IMMEDIATE transaction: two scheduler processes cannot
+            # both win the same step.  Register inflight *before* commit so the
+            # reaper can never mistake this claim for an orphan.
+            self._mark_inflight(kind, row["id"], True)
+            try:
+                cur = conn.execute(
+                    f"UPDATE jobs SET {state_col}='running', {owner_col}=?, status=?, "
+                    "updated_at=? WHERE id=? AND " + f"{state_col}='pending'",
+                    (self.dispatcher_id,
+                     "generating" if kind == "generation" else "validating",
+                     t, row["id"]),
+                )
+                if cur.rowcount != 1:
+                    self._mark_inflight(kind, row["id"], False)
+                    return None
+                fresh = conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+                return dict(fresh)
+            except BaseException:
+                self._mark_inflight(kind, row["id"], False)
+                raise
 
-    def _finish_generation(self, job: dict, instance: Instance, resp_body: dict) -> None:
-        result = resp_body["result"]
-        artifact_path = resp_body["artifact_path"]
-        with db.tx(self.db_path) as conn:
-            conn.execute(
-                """UPDATE jobs SET generation_state='completed', gen_version_used=?,
-                   gen_instance=?, gen_load_performed=?, artifact_path=?,
-                   result=?, gen_lease_until=NULL, status='generated', updated_at=?
-                   WHERE id=?""",
-                (resp_body["version"], instance.key,
-                 1 if resp_body.get("load_performed") else 0,
-                 artifact_path, json.dumps(result), db.now(), job["id"]),
-            )
-            db.event(conn, "generated", {
-                "job_id": job["id"], "version": resp_body["version"],
-                "instance": instance.key,
-            })
-        self.log("generated", job_id=job["id"], version=resp_body["version"],
-                 instance=instance.key)
+    def _finish_generation(self, job: dict, instance: Instance, resp_body: dict,
+                           adopted: bool = False) -> bool:
+        applied = commit_generation_result(
+            self.db_path, job["id"],
+            version=resp_body["version"], instance_key=instance.key,
+            load_performed=bool(resp_body.get("load_performed")),
+            artifact_path=resp_body["artifact_path"],
+            result=resp_body["result"], dispatcher_id=self.dispatcher_id,
+            adopted=adopted,
+        )
+        if applied:
+            self.log("generated", job_id=job["id"], version=resp_body["version"],
+                     instance=instance.key, adopted=adopted)
+        else:
+            self.log("late_result_ignored", job_id=job["id"], step="generation",
+                     instance=instance.key)
+        return applied
 
-    def _finish_validation(self, job: dict, instance: Instance, resp_body: dict) -> None:
-        result = resp_body["result"]
-        with db.tx(self.db_path) as conn:
-            row = conn.execute("SELECT result FROM jobs WHERE id=?", (job["id"],)).fetchone()
-            generation = db.json_load(row["result"]) if row else None
-            conn.execute(
-                """UPDATE jobs SET validation_state='completed', val_version_used=?,
-                   val_instance=?, val_load_performed=?, result=?, status='completed',
-                   val_lease_until=NULL, updated_at=? WHERE id=?""",
-                (resp_body["version"], instance.key,
-                 1 if resp_body.get("load_performed") else 0,
-                 json.dumps({"generation": generation, "validation": result},
-                            ensure_ascii=False),
-                 db.now(), job["id"]),
-            )
-            db.event(conn, "validated", {
-                "job_id": job["id"], "version": resp_body["version"],
-                "instance": instance.key,
-            })
-        self.log("validated", job_id=job["id"], version=resp_body["version"],
-                 instance=instance.key)
+    def _finish_validation(self, job: dict, instance: Instance, resp_body: dict,
+                           adopted: bool = False) -> bool:
+        applied = commit_validation_result(
+            self.db_path, job["id"],
+            version=resp_body["version"], instance_key=instance.key,
+            load_performed=bool(resp_body.get("load_performed")),
+            validation_result=resp_body["result"],
+            dispatcher_id=self.dispatcher_id, adopted=adopted,
+        )
+        if applied:
+            self.log("validated", job_id=job["id"], version=resp_body["version"],
+                     instance=instance.key, adopted=adopted)
+        else:
+            self.log("late_result_ignored", job_id=job["id"], step="validation",
+                     instance=instance.key)
+        return applied
 
     def _fail(self, job: dict, kind: str, error: str, retryable: bool) -> None:
         col = "gen" if kind == "generation" else "val"
@@ -177,24 +319,30 @@ class Dispatcher:
                                (job["id"],)).fetchone()
             attempts = row["a"] if row else 1
             if retryable and attempts < 4:
-                conn.execute(
+                cur = conn.execute(
                     f"UPDATE jobs SET {state_col}='pending', {col}_lease_until=NULL,"
-                    f" {col}_retry_at=?, status=?, updated_at=? WHERE id=?",
+                    f" {col}_retry_at=?, status=?, updated_at=? "
+                    f"WHERE id=? AND {state_col}='running'",
                     (db.now() + 0.3, "accepted" if kind == "generation" else "generated",
                      db.now(), job["id"]),
                 )
+                if cur.rowcount == 1:
+                    db.event(conn, "step_error", {"job_id": job["id"], "step": kind,
+                                                  "error": error, "retryable": retryable})
             else:
                 # Record the version the call was made under even on failure,
-                # so the trail always shows what actually ran.
-                conn.execute(
+                # so the trail always shows what actually ran.  The CAS guard
+                # avoids clobbering a state a peer already confirmed.
+                cur = conn.execute(
                     f"UPDATE jobs SET {state_col}='failed', {col}_lease_until=NULL,"
                     f" {col}_version_used=?, result=?, status='failed', updated_at=?"
-                    " WHERE id=?",
+                    f" WHERE id=? AND {state_col}='running'",
                     (job["accepted_version"],
                      json.dumps({"error": error}), db.now(), job["id"]),
                 )
-            db.event(conn, "step_error", {"job_id": job["id"], "step": kind,
-                                          "error": error, "retryable": retryable})
+                if cur.rowcount == 1:
+                    db.event(conn, "step_error", {"job_id": job["id"], "step": kind,
+                                                  "error": error, "retryable": retryable})
         self.log("step_error", job_id=job["id"], step=kind, error=error)
 
     def _release_claim(self, job: dict, kind: str, reason: str) -> None:
@@ -203,11 +351,35 @@ class Dispatcher:
         with db.tx(self.db_path) as conn:
             conn.execute(
                 f"UPDATE jobs SET {state_col}='pending', {col}_lease_until=NULL,"
-                f" {col}_retry_at=?, status=?, updated_at=? WHERE id=?",
+                f" {col}_retry_at=?, status=?, updated_at=? "
+                f"WHERE id=? AND {state_col}='running'",
                 (db.now() + 0.15,
                  "accepted" if kind == "generation" else "generated",
                  db.now(), job["id"]),
             )
+
+    def _reset_orphan(self, job: dict, kind: str, reason: str) -> bool:
+        """Give an orphaned running step back to the queue for re-dispatch."""
+        col = "gen" if kind == "generation" else "val"
+        state_col = "generation_state" if kind == "generation" else "validation_state"
+        with db.tx(self.db_path) as conn:
+            cur = conn.execute(
+                f"UPDATE jobs SET {state_col}='pending', {col}_lease_until=NULL,"
+                f" {col}_retry_at=?, status=?, updated_at=? "
+                f"WHERE id=? AND {state_col}='running'",
+                (db.now() + 0.1,
+                 "accepted" if kind == "generation" else "generated",
+                 db.now(), job["id"]),
+            )
+            applied = cur.rowcount == 1
+            if applied:
+                db.event(conn, "step_redispatch", {
+                    "job_id": job["id"], "step": kind, "reason": reason,
+                    "by": self.dispatcher_id,
+                })
+        if applied:
+            self.log("orphan_redispatch", job_id=job["id"], step=kind, reason=reason)
+        return applied
 
 
     def _run_step(self, job: dict, kind: str) -> bool:
@@ -275,16 +447,18 @@ class Dispatcher:
                 req["fail"] = bool(json.loads(job["payload"]).get("fail_validation", False))
             else:
                 req["fail"] = bool(json.loads(job["payload"]).get("fail_generation", False))
-            # Count the attempt and record the started/lease only here, at the
-            # moment the instance is actually about to execute the call.
+            # Count the attempt and record the started/lease/instance only here,
+            # at the moment the instance is actually about to execute the call.
+            # Recording the instance lets the failover reaper find and adopt
+            # the call still running on a surviving worker.
             with db.tx(self.db_path) as conn:
                 col = "gen" if kind == "generation" else "val"
                 state_col = "generation_state" if kind == "generation" else "validation_state"
                 conn.execute(
                     f"UPDATE jobs SET {col}_attempts={col}_attempts+1,"
-                    f" {col}_started_at=?, {col}_lease_until=?, {state_col}='running'"
-                    " WHERE id=?",
-                    (db.now(), db.now() + LEASE_SECONDS, job["id"]),
+                    f" {col}_started_at=?, {col}_lease_until=?, {col}_instance=?,"
+                    f" {state_col}='running' WHERE id=?",
+                    (db.now(), db.now() + LEASE_SECONDS, inst.key, job["id"]),
                 )
             inst.calls += 1
             code, body = inst.request("POST", path, req, timeout=120.0)
@@ -359,21 +533,154 @@ class Dispatcher:
                             self._release_claim(job, kind, "step crash")
                         except Exception:
                             pass
+                    finally:
+                        self._mark_inflight(kind, job["id"], False)
                     break
             if not did:
                 self.stop.wait(self.poll)
 
+    # -- failover reaper ----------------------------------------------------
     def start(self) -> None:
-        db.rewind_incomplete_steps(self.db_path)
+        db.register_dispatcher(self.db_path, self.dispatcher_id,
+                               os.getpid(), self.api_port)
         for n in range(self.threads):
             t = threading.Thread(target=self._worker, name=f"sched-{n}", daemon=True)
             t.start()
             self.workers.append(t)
+        # Heartbeat runs on its own thread so a slow orphan reconciliation
+        # (HTTP calls to workers) can never delay the liveness signal.
+        self.heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, name="heartbeat", daemon=True)
+        self.heartbeat_thread.start()
+        self.reaper_thread = threading.Thread(target=self._reaper_loop,
+                                              name="failover-reaper", daemon=True)
+        self.reaper_thread.start()
 
     def shutdown(self) -> None:
         self.stop.set()
         for t in self.workers:
             t.join(timeout=2.0)
+        if self.heartbeat_thread is not None:
+            self.heartbeat_thread.join(timeout=1.0)
+        if self.reaper_thread is not None:
+            self.reaper_thread.join(timeout=1.0)
+        db.mark_dispatcher_stopped(self.db_path, self.dispatcher_id)
+
+    def _heartbeat_loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                db.heartbeat_dispatcher(self.db_path, self.dispatcher_id)
+            except Exception as exc:  # a DB hiccup must not kill the thread
+                self.log("heartbeat_error", error=f"{type(exc).__name__}: {exc}")
+            self.stop.wait(HEARTBEAT_INTERVAL)
+
+    def _reaper_loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                self._scan_orphans(db.now())
+            except Exception as exc:  # a reaper hiccup must never kill the thread
+                self.log("reaper_error", error=f"{type(exc).__name__}: {exc}")
+            self.stop.wait(REAPER_INTERVAL)
+
+    def _scan_orphans(self, now: float) -> None:
+        liveness = db.dispatcher_liveness(self.db_path, self.stale_seconds)
+        with db.read(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE generation_state='running'"
+                " OR validation_state='running'"
+            ).fetchall()
+        for r in rows:
+            job = dict(r)
+            for kind, state_col, owner_col in (
+                ("generation", "generation_state", "gen_dispatcher"),
+                ("validation", "validation_state", "val_dispatcher"),
+            ):
+                if job[state_col] != "running":
+                    continue
+                if self._is_inflight(kind, job["id"]):
+                    continue  # this process is actively driving the call
+                owner = job[owner_col]
+                if owner == self.dispatcher_id:
+                    # A running row owned by this id but not in our inflight
+                    # set was left by a previous incarnation of this named
+                    # dispatcher (restart).  Recover it immediately.
+                    pass
+                else:
+                    peer = liveness.get(owner) if owner else None
+                    if peer is not None and peer.get("alive"):
+                        continue  # the owning scheduler is still alive
+                    # owner missing / stopped / heartbeat stale -> orphan
+                try:
+                    self._reconcile_step(job, kind)
+                except Exception as exc:
+                    self.log("reconcile_error", job_id=job["id"], step=kind,
+                             error=f"{type(exc).__name__}: {exc}")
+
+    def _reconcile_step(self, job: dict, kind: str) -> None:
+        """Recover one orphaned running step without duplicate execution.
+
+        Order of preference:
+        1. The worker that received the original call is still alive and has a
+           done record -> adopt its result through the CAS committer.
+        2. Its call is still running -> keep waiting (the slow call is still
+           producing the result on the surviving instance).
+        3. The call ended in error -> record the failure/retry.
+        4. The instance is unreachable (grace period) or has no record of the
+           call (worker restarted/killed) -> return the step to the queue so a
+           scheduler re-dispatches it.
+        """
+        col = "gen" if kind == "generation" else "val"
+        inst_key = job.get(f"{col}_instance")
+        if not inst_key:
+            self._reset_orphan(job, kind, "no instance recorded before stop")
+            return
+        inst = next((i for i in self.instances if i.key == inst_key), None)
+        if inst is None:
+            self._reset_orphan(job, kind, f"unknown instance {inst_key}")
+            return
+        records = inst.call_records(job_id=job["id"], step=kind)
+        if records is None:
+            # Registry fetch failed: distinguish a briefly unreachable worker
+            # from a worker that is gone for good.
+            if inst.health() is None:
+                key = (kind, job["id"])
+                since = self._lost_since.get(key)
+                t = db.now()
+                if since is None:
+                    self._lost_since[key] = t
+                    return
+                if t - since < INSTANCE_LOST_GRACE:
+                    return
+                self._lost_since.pop(key, None)
+                self._reset_orphan(job, kind, f"instance {inst_key} unreachable")
+                return
+            records = []
+        self._lost_since.pop((kind, job["id"]), None)
+        done = next((r for r in records if r.get("status") == "done"), None)
+        errored = next((r for r in records if r.get("status") == "error"), None)
+        running = next((r for r in records if r.get("status") == "running"), None)
+        if done is not None:
+            body = done.get("body") or {}
+            self.log("adopting_result", job_id=job["id"], step=kind,
+                     instance=inst_key, record=done.get("key"),
+                     by=self.dispatcher_id)
+            if kind == "generation":
+                self._finish_generation(job, inst, body, adopted=True)
+            else:
+                self._finish_validation(job, inst, body, adopted=True)
+            return
+        if errored is not None:
+            self._fail(job, kind, errored.get("error") or "worker call error",
+                       retryable=True)
+            return
+        if running is not None:
+            # The original slow call is still executing on the surviving
+            # instance; wait for it rather than running the step a second time.
+            self.log("orphan_call_in_flight", job_id=job["id"], step=kind,
+                     instance=inst_key, by=self.dispatcher_id)
+            return
+        self._reset_orphan(job, kind,
+                            f"no call record on {inst_key} (worker restarted or killed)")
 
     def snapshot(self) -> dict[str, Any]:
         from . import control
@@ -400,6 +707,7 @@ class Dispatcher:
 
 ROUTES = [
     ("GET", r"/health", "health"),
+    ("GET", r"/dispatchers", "dispatchers"),
     ("GET", r"/entrypoints", "entrypoints"),
     ("GET", r"/rounds", "rounds"),
     ("GET", r"/jobs", "jobs"),
@@ -452,7 +760,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         d = self.dispatcher
         try:
             if name == "health":
-                return self._send(200, {"ok": True, "threads": d.threads})
+                return self._send(200, {
+                    "ok": True, "threads": d.threads,
+                    "dispatcher": d.dispatcher_id, "pid": os.getpid(),
+                    "api_port": d.api_port,
+                })
+            if name == "dispatchers":
+                return self._send(200, {"dispatchers": db.list_dispatchers(d.db_path)})
             if name == "entrypoints":
                 return self._send(200, {"entrypoints": control.list_entrypoints(d.db_path)})
             if name == "rounds":
@@ -541,21 +855,42 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", required=True)
     ap.add_argument("--api-port", type=int, required=True)
     ap.add_argument("--threads", type=int, default=3)
+    ap.add_argument("--name", default="dispatcher",
+                    help="stable scheduler id shared with the dispatchers registry")
+    ap.add_argument("--stale-seconds", type=float, default=STALE_SECONDS,
+                    help="peer heartbeat age after which a scheduler is considered dead")
     args = ap.parse_args(argv)
     with open(args.config, "r", encoding="utf-8") as fh:
         config = json.load(fh)
     db.init_db(args.db, config["entrypoints"])
-    dispatcher = Dispatcher(args.db, build_instances(config), threads=args.threads)
+    dispatcher = Dispatcher(
+        args.db, build_instances(config), threads=args.threads,
+        dispatcher_id=args.name, api_port=args.api_port,
+        stale_seconds=float(config.get("heartbeat_stale_seconds", args.stale_seconds)),
+    )
     api = make_api(dispatcher, args.api_port)
     dispatcher.start()
     threading.Thread(target=api.serve_forever, kwargs={"poll_interval": 0.05},
                      daemon=True).start()
-    print(json.dumps({"ready": True, "pid": os.getpid(), "api_port": args.api_port}), flush=True)
+
+    # SIGTERM/SIGINT only wake the main thread; the actual shutdown runs in
+    # the finally block and is idempotent, so duplicate signals (e.g. a process
+    # supervisor and a shell trap both signalling) cannot interrupt cleanup.
+    shutdown_event = threading.Event()
+
+    def _term_handler(_signum, _frame):
+        shutdown_event.set()
+
     try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
+        signal.signal(signal.SIGTERM, _term_handler)
+        signal.signal(signal.SIGINT, _term_handler)
+    except (ValueError, OSError):  # not the main thread / unsupported
         pass
+
+    print(json.dumps({"ready": True, "pid": os.getpid(), "name": args.name,
+                      "api_port": args.api_port}), flush=True)
+    try:
+        shutdown_event.wait()
     finally:
         dispatcher.shutdown()
         api.shutdown()

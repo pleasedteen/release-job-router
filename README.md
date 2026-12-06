@@ -10,6 +10,12 @@
 python3 scripts/drill.py          # 一条命令，约 40 秒，打印可读结论
 ```
 
+取消能力有独立的一条离线命令（约 18 秒，10 个断言，详见下文「作业取消」）：
+
+```
+python3 scripts/cancel_drill.py  # 取消三阶段 + 取消/完成竞态 + 重启后状态，80 秒内
+```
+
 ---
 
 ## 快速开始
@@ -32,6 +38,8 @@ python3 -m artifact_platform.cli pause 1      # 1 是 round_id
 python3 -m artifact_platform.cli resume 1
 python3 -m artifact_platform.cli next 1
 python3 -m artifact_platform.cli rollback 1
+python3 -m artifact_platform.cli cancel <job-id> --reason "值班员取消"   # 排队中/生成中/校验中均可
+python3 -m artifact_platform.cli job <job-id>        # 查看 cancelled 状态与取消阶段/原因
 python3 -m artifact_platform.cli watch        # 实时看版本/批次/作业进度
 ```
 
@@ -82,6 +90,11 @@ python3 -m artifact_platform.cli watch        # 实时看版本/批次/作业进
    实例重启后另一实例接管（T11）。
 8. **可观测**：`GET /status` 返回各入口当前版本、批次进度、每个作业两步的实际版本、
    各实例装载状态（T14）；CLI `status` / `watch` 渲染成人可读表格。
+9. **取消**：排队中/生成中/校验中均可经 CLI/API 取消，终态 `cancelled` 可查；
+   取消与完成的竞态由状态 CAS 仲裁、先提交者胜；取消后停发新制品/校验派发/结果提交，
+   已提交制品仍可查；在途慢调用被即时中止，原实例在原定结束前复用已装载规则接同版本
+   新任务；重启后取消状态保留、已取消作业不重派、其他作业按受理版本继续
+   （`scripts/cancel_drill.py` C1–C9 全覆盖）。
 
 ---
 
@@ -108,6 +121,69 @@ dispatcher 每次执行一步时：
 
 `jobs.gen_attempts` / `val_attempts` 只在**真正调用实例**时 +1；因实例繁忙而退回 pending
 不算一次尝试，便于区分「重试」与「排队」。
+
+---
+
+## 作业取消（值班员入口）
+
+值班员通过**既有入口**取消作业：CLI `python3 -m artifact_platform.cli cancel <job-id>`
+或 HTTP `POST /jobs/{id}/cancel`（body 可带 `reason` / `by`）。排队中
+（`generation_state/validation_state='pending'`）、生成中、校验中的作业都可取消；
+成功后 `GET /jobs/{id}`、`GET /jobs?status=cancelled`、`GET /status` 与 `cli status/job`
+都能查到 `status='cancelled'` 以及 `cancel_stage`
+（`generation-queue` / `generation` / `validation-queue` / `validation`）、
+`cancelled_at`、`cancel_reason`、`cancel_by`。重复取消幂等返回；对已
+`completed`/`failed` 的作业取消返回 `409`。
+
+取消的提交与后续防护全部落在 SQLite 条件更新上：
+
+1. **取消即终态**：`cancel_job` 在一个 `BEGIN IMMEDIATE` 事务里执行
+   `UPDATE jobs SET status='cancelled' ... WHERE id=? AND status IN
+   ('accepted','generating','generated','validating')`；pending 步骤直接置为
+   `cancelled`，调度认领查询只认 `pending`，因此排队作业不会再被派发。
+2. **取消与完成的竞态，先提交的终态为准**：生成/校验完成的回写是
+   `... WHERE id=? AND status='generating'/'validating'` 的 CAS，取消也是 CAS；
+   SQLite 写事务串行化，两个终态提交只有一个生效。若完成先提交（`completed`），
+   取消事务的条件更新命中 0 行并返回 409；若取消先提交，迟到的完成回写 0 行，
+   结果被丢弃，调度线程把仍为 `running` 的步骤对账为 `cancelled`。
+3. **取消生效后停止三类动作**：不再发布新制品（生成完成 CAS 失败即不写
+   `artifact_path/result`）、不再派发校验（校验认领要求
+   `generation_state='completed' AND validation_state='pending'`，取消后为
+   `cancelled`）、不再提交新校验结果（校验完成 CAS 同样被拒）；派发前还有一道
+   `... WHERE status<>'cancelled'` 的尝试计数闸门，选中/装载期间被取消也不会真正
+   调用实例。
+4. **已提交制品仍可查**：生成已完成的作业被取消时，`artifact_path` 与生成结果原样
+   保留；`GET /jobs/{id}/artifact` 可直接取回制品文件（文件内仍带受理版本），
+   磁盘文件也不删除。
+5. **在途慢调用快速中止 + 原实例复用**：取消事务提交后，dispatcher 按进程内
+   `active_calls` 登记表向**正在执行该调用的那个实例**发 `POST /cancel`；实例的慢
+   等待是可中断的 `Event.wait(delay)`，收到信号立即返回 `{"cancelled": true}`，
+   在计算/写制品之前退出，因此原实例在慢调用**原定结束时刻之前**就释放。该实例
+   仍装载着同一版规则，紧接着的同版本新任务在选实例时优先命中它、`/health` 显示
+   `loaded_version` 相同而跳过 `/load`（`load_count` 不变、作业
+   `gen/val_load_performed=0`）。取消信号万一丢失也安全：完成 CAS 与重启恢复兜底。
+6. **重启不重派已取消作业**：dispatcher 启动时 `rewind_incomplete_steps`
+   跳过 `status='cancelled'` 的行，随后 `recover_cancelled_steps` 把取消时仍标记
+   `running` 的步骤对账为 `cancelled`。取消状态与尝试计数都在 SQLite，重启后可查、
+   不重派；其他作业（含重启前受理、绑定版本）继续按 `accepted_version` 执行。
+
+### 取消专项离线命令
+
+```bash
+python3 scripts/cancel_drill.py          # 约 18 秒，10 个断言，退出码 0 表示全部通过
+python3 scripts/cancel_drill.py --verbose  # 结束前额外打印最终状态表
+```
+
+该命令使用独立配置 `config/cancel.json`（API `9300`、generator `9311`、
+validator `9321`，每类一个实例以便确定性验证「原实例接新任务 + 复用规则」）和独立
+状态目录 `.run-cancel/`，不依赖网络或第三方包。10 项检查覆盖：排队生成取消且同实例
+慢作业不受影响（C1）、排队校验取消后制品仍可查（C2）、在途生成取消的快速中止与
+原实例同版本复用且新任务早于原调用截止（C3，实测中止约 0.01–0.2s、新任务在原定
+8s 截止前约 7s 完成）、在途校验取消与校验实例复用（C4）、完成先提交时取消 409
+（C5）、24 轮真实并发的取消/完成 CAS 仲裁（C6，两种先后都可能出现且每轮恰有一个
+终态赢家）、CLI 子进程入口与冲突退出码和 `cli status` 渲染（C7）、dispatcher
+重启后取消状态可查/尝试计数冻结/孤儿 running 步骤对账/其他作业按 v1 续跑（C8）、
+80 秒预算（C9）。原始 `scripts/drill.py` 的 19 项回归在改动后仍全部通过（约 43s）。
 
 ---
 
@@ -145,8 +221,11 @@ dispatcher 每次执行一步时：
 ## 测试命令
 
 ```bash
-python3 scripts/drill.py            # 结果摘要 + 断言列表
+python3 scripts/drill.py            # 结果摘要 + 断言列表（既有发布语义，19 项）
 python3 scripts/drill.py --verbose  # 结束前额外打印最终状态表（入口版本/批次/作业/实例）
+
+python3 scripts/cancel_drill.py     # 取消专项：取消/竞态/重启，10 项，约 18 秒
+python3 scripts/cancel_drill.py --verbose
 ```
 
 输出示例（节选）：
@@ -169,24 +248,29 @@ DRILL RESULT: 19/19 checks passed in 43.1s
 
 ```
 artifact_platform/
-  db.py             SQLite 模式、事务、事件、重启恢复
-  control.py        放行/暂停/恢复/回退 状态机、受理作业、状态查询
-  dispatcher.py     调度线程、实例选择、HTTP API、/status
-  worker_server.py  生成/校验实例（单线程，单版本装载）
+  db.py             SQLite 模式、事务、事件、重启恢复、取消步骤对账与迁移
+  control.py        放行/暂停/恢复/回退 状态机、受理作业、取消作业、状态查询
+  dispatcher.py     调度线程、实例选择、HTTP API、/status、取消信号与完成 CAS
+  worker_server.py  生成/校验实例（单线程，单版本装载，可中断的慢调用与 /cancel）
   lab.py            进程编排（测试与脚本共用）
-  cli.py            运维命令行
-config/local.json   本地配置
+  cli.py            运维命令行（含 cancel 子命令）
+config/local.json   本地配置（2 生成 + 2 校验，端口 9200/9101-9202）
+config/cancel.json  取消专项演练配置（1 生成 + 1 校验，端口 9300/9311/9321）
 fixtures/jobs/      作业夹具
-scripts/drill.py    一键演练（80 秒内）
-scripts/start_lab.sh 手动启动
+scripts/drill.py          一键发布演练（80 秒内，19 断言）
+scripts/cancel_drill.py   一键取消演练（80 秒内，10 断言）
+scripts/start_lab.sh      手动启动
 ```
 
 ## HTTP API 摘要
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | `/status` | 入口版本、批次进度、作业两步实际版本、实例状态 |
-| GET | `/entrypoints` `/rounds` `/jobs` `/jobs/{id}` | 明细查询（`?status=`、`?entrypoint_id=` 等过滤） |
+| GET | `/status` | 入口版本、批次进度、作业两步实际版本与取消信息、实例状态 |
+| GET | `/entrypoints` `/rounds` `/jobs` `/jobs/{id}` | 明细查询（`?status=`、`?entrypoint_id=` 等过滤；`?status=cancelled`） |
+| GET | `/jobs/{id}/artifact` | 取回作业已提交的制品文件（取消后仍可查；无制品时 404） |
 | POST | `/jobs` | 受理作业（可带 `gen_delay_ms`、`val_delay_ms`、`validation_not_before`） |
+| POST | `/jobs/{id}/cancel` | 取消排队中/生成中/校验中的作业（body 可带 `reason`、`by`；终态冲突返回 409） |
 | POST | `/release` | 开启一轮（`target_version`、`entrypoints`、`batch_size`） |
 | POST | `/release/{id}` | `action` = `pause` / `resume` / `next` / `rollback` |
+| POST | `:worker/cancel`（实例 9101/9102/9201/9202 等） | 实例内部接口：中断在途慢调用（dispatcher 调用，值班员不直接使用） |

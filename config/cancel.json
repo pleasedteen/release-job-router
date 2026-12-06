@@ -1,0 +1,13 @@
+{
+  "api_port": 9300,
+  "dispatcher_threads": 3,
+  "entrypoints": [
+    {"id": "eu-orders", "name": "EU orders intake", "initial_version": "v1"},
+    {"id": "us-orders", "name": "US orders intake", "initial_version": "v1"},
+    {"id": "apac-orders", "name": "APAC orders intake", "initial_version": "v1"}
+  ],
+  "instances": [
+    {"key": "generator-a", "service": "generator", "port": 9311},
+    {"key": "validator-a", "service": "validator", "port": 9321}
+  ]
+}

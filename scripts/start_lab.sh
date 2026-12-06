@@ -8,6 +8,10 @@
 #   python3 -m artifact_platform.cli status
 #   python3 -m artifact_platform.cli accept eu-orders --fixture fixtures/jobs/eu-orders.json
 #   python3 -m artifact_platform.cli release v2 --entrypoints eu-orders,us-orders --batch-size 2
+#   python3 -m artifact_platform.cli cancel <job-id>   # cancel queued/generating/validating job
+#
+# Cancellation verification (self-contained, ~18s, own ports/state):
+#   python3 scripts/cancel_drill.py
 #
 set -euo pipefail
 cd "$(dirname "$0")/.."

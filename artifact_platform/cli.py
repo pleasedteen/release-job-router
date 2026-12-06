@@ -8,6 +8,7 @@ Examples:
     python3 -m artifact_platform.cli accept leave --fixture fixtures/jobs/eu-orders.json
     python3 -m artifact_platform.cli release v2 --entrypoints eu-orders,us-orders --batch-size 2
     python3 -m artifact_platform.cli pause 1 / resume 1 / next 1 / rollback 1
+    python3 -m artifact_platform.cli cancel <job-id> [--reason "..."]
     python3 -m artifact_platform.cli job <job-id>
 """
 
@@ -116,6 +117,12 @@ def main(argv: list[str] | None = None) -> int:
     p_job = sub.add_parser("job")
     p_job.add_argument("job_id")
 
+    p_cancel = sub.add_parser("cancel", help="cancel a queued/generating/validating job")
+    p_cancel.add_argument("job_id")
+    p_cancel.add_argument("--reason", default="operator cancel",
+                          help="human-readable cancellation reason stored with the job")
+    p_cancel.add_argument("--by", default="operator", help="operator identity (audit trail)")
+
     args = ap.parse_args(argv)
     port = args.port
 
@@ -154,8 +161,14 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  {j['status']:<11} gen={j['gen_version_used']} "
                           f"val={j['val_version_used']}")
                     previous = state
-                if j["status"] in ("completed", "failed"):
-                    return 0 if j["status"] == "completed" else 2
+                if j["status"] in ("completed", "failed", "cancelled"):
+                    if j["status"] == "completed":
+                        return 0
+                    if j["status"] == "cancelled":
+                        print(f"  job cancelled ({j.get('cancel_stage')}): "
+                              f"{j.get('cancel_reason') or ''}")
+                        return 3
+                    return 2
                 time.sleep(0.2)
             return 1
         print(json.dumps(out, ensure_ascii=False))
@@ -176,6 +189,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "job":
         print(json.dumps(call(port, "GET", f"/jobs/{args.job_id}")["job"],
                          ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "cancel":
+        out = call(port, "POST", f"/jobs/{args.job_id}/cancel",
+                   {"reason": args.reason, "by": args.by}, timeout=15.0)
+        if "error" in out:
+            print(f"cancel failed for {args.job_id}: {out['error']}", file=sys.stderr)
+            return 1
+        job = out.get("job") or {}
+        if job.get("status") == "cancelled":
+            print(
+                f"CANCELLED {job.get('job_id', args.job_id)} "
+                f"stage={job.get('cancel_stage')} "
+                f"at={time.strftime('%H:%M:%S', time.localtime(job.get('cancelled_at') or time.time()))} "
+                f"reason={job.get('cancel_reason') or ''}"
+            )
+            print(f"  query: python3 -m artifact_platform.cli job {job.get('job_id', args.job_id)}")
+            return 0
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     return 1
 

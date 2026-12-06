@@ -12,6 +12,13 @@ Key guarantees:
   that is busy or mid-reload is skipped; another instance is tried.
 * If no instance is free, the step is released back to pending and retried
   shortly -- no work is lost and slow calls only consume their own instance.
+
+Cancellation: `POST /jobs/{id}/cancel` commits a guarded terminal
+'scancelled' transition (CAS against the status a completion would write),
+then signals the pinned worker to abort an in-flight slow call.  Every
+completion/attempt/release write is status-guarded, so a late call result can
+never overwrite the cancel; cancelled steps are reconciled to 'cancelled' and
+startup recovery never re-dispatches cancelled jobs.
 """
 
 from __future__ import annotations
@@ -87,6 +94,10 @@ class Dispatcher:
         # (service, version) -> set of instance keys that refused to load it.
         self._rejected: dict[tuple[str, str], set[str]] = {}
         self._rejected_lock = threading.Lock()
+        # job_id -> Instance currently executing its business call.  Lets the
+        # cancel API deliver a fast abort signal to the exact pinned instance.
+        self.active_calls: dict[str, Instance] = {}
+        self._active_lock = threading.Lock()
 
     # -- logging -----------------------------------------------------------
     def log(self, msg: str, **fields: Any) -> None:
@@ -102,12 +113,14 @@ class Dispatcher:
             if kind == "generation":
                 row = conn.execute(
                     "SELECT * FROM jobs WHERE generation_state='pending'"
+                    " AND status<>'cancelled'"
                     " AND gen_retry_at<=? ORDER BY accepted_at LIMIT 1", (t,)
                 ).fetchone()
             else:
                 row = conn.execute(
                     "SELECT * FROM jobs WHERE generation_state='completed'"
-                    " AND validation_state='pending' AND val_retry_at<=?"
+                    " AND validation_state='pending' AND status<>'cancelled'"
+                    " AND val_retry_at<=?"
                     " AND validation_not_before<=? ORDER BY accepted_at LIMIT 1",
                     (t, t),
                 ).fetchone()
@@ -127,49 +140,108 @@ class Dispatcher:
             fresh = conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
             return dict(fresh)
 
-    def _finish_generation(self, job: dict, instance: Instance, resp_body: dict) -> None:
+    def _finish_generation(self, job: dict, instance: Instance, resp_body: dict) -> bool:
+        """Commit a generation result.
+
+        The UPDATE is a compare-and-set on the pre-call status 'generating', so
+        a cancel transaction that committed first makes rowcount 0 and the late
+        result is never published.  Returns True iff this call committed.
+        """
         result = resp_body["result"]
         artifact_path = resp_body["artifact_path"]
         with db.tx(self.db_path) as conn:
-            conn.execute(
+            cur = conn.execute(
                 """UPDATE jobs SET generation_state='completed', gen_version_used=?,
                    gen_instance=?, gen_load_performed=?, artifact_path=?,
                    result=?, gen_lease_until=NULL, status='generated', updated_at=?
-                   WHERE id=?""",
+                   WHERE id=? AND status='generating'""",
                 (resp_body["version"], instance.key,
                  1 if resp_body.get("load_performed") else 0,
                  artifact_path, json.dumps(result), db.now(), job["id"]),
             )
-            db.event(conn, "generated", {
-                "job_id": job["id"], "version": resp_body["version"],
-                "instance": instance.key,
-            })
-        self.log("generated", job_id=job["id"], version=resp_body["version"],
-                 instance=instance.key)
+            committed = cur.rowcount == 1
+            if committed:
+                db.event(conn, "generated", {
+                    "job_id": job["id"], "version": resp_body["version"],
+                    "instance": instance.key,
+                })
+        if committed:
+            self.log("generated", job_id=job["id"], version=resp_body["version"],
+                     instance=instance.key)
+        else:
+            self.log("generation_commit_lost_race", job_id=job["id"],
+                     instance=instance.key)
+        return committed
 
-    def _finish_validation(self, job: dict, instance: Instance, resp_body: dict) -> None:
+    def _finish_validation(self, job: dict, instance: Instance, resp_body: dict) -> bool:
+        """Commit the terminal validation result with the same cancel/complete CAS."""
         result = resp_body["result"]
         with db.tx(self.db_path) as conn:
             row = conn.execute("SELECT result FROM jobs WHERE id=?", (job["id"],)).fetchone()
             generation = db.json_load(row["result"]) if row else None
-            conn.execute(
+            cur = conn.execute(
                 """UPDATE jobs SET validation_state='completed', val_version_used=?,
                    val_instance=?, val_load_performed=?, result=?, status='completed',
-                   val_lease_until=NULL, updated_at=? WHERE id=?""",
+                   val_lease_until=NULL, updated_at=? WHERE id=? AND status='validating'""",
                 (resp_body["version"], instance.key,
                  1 if resp_body.get("load_performed") else 0,
                  json.dumps({"generation": generation, "validation": result},
                             ensure_ascii=False),
                  db.now(), job["id"]),
             )
-            db.event(conn, "validated", {
-                "job_id": job["id"], "version": resp_body["version"],
-                "instance": instance.key,
+            committed = cur.rowcount == 1
+            if committed:
+                db.event(conn, "validated", {
+                    "job_id": job["id"], "version": resp_body["version"],
+                    "instance": instance.key,
+                })
+        if committed:
+            self.log("validated", job_id=job["id"], version=resp_body["version"],
+                     instance=instance.key)
+        else:
+            self.log("validation_commit_lost_race", job_id=job["id"],
+                     instance=instance.key)
+        return committed
+
+    def _settle_cancelled(self, job: dict, kind: str, instance: Instance | None = None) -> None:
+        """Reconcile a step whose call ended after the job was cancelled.
+
+        The cancel transaction already committed the terminal 'cancelled' status;
+        the running step state is now flipped to 'cancelled' so the scheduler and
+        restart recovery never touch it again.
+        """
+        col = "gen" if kind == "generation" else "val"
+        state_col = "generation_state" if kind == "generation" else "validation_state"
+        with db.tx(self.db_path) as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if row is None or row["status"] != "cancelled":
+                self.log("settle_cancel_skip", job_id=job["id"], step=kind,
+                         status=row["status"] if row else None)
+                return
+            conn.execute(
+                f"UPDATE jobs SET {state_col}='cancelled', {col}_lease_until=NULL,"
+                f" {col}_version_used=COALESCE({col}_version_used, ?),"
+                f" {col}_instance=COALESCE({col}_instance, ?),"
+                f" updated_at=? WHERE id=? AND {state_col}='running'",
+                (job.get("accepted_version"), instance.key if instance else None,
+                 db.now(), job["id"]),
+            )
+            db.event(conn, "job_call_aborted", {
+                "job_id": job["id"], "step": kind,
+                "instance": instance.key if instance else None,
             })
-        self.log("validated", job_id=job["id"], version=resp_body["version"],
-                 instance=instance.key)
+        self.log("call_settled_after_cancel", job_id=job["id"], step=kind,
+                 instance=instance.key if instance else None)
 
     def _fail(self, job: dict, kind: str, error: str, retryable: bool) -> None:
+        # A cancel that committed while the call was in flight owns the terminal
+        # state; a late transport/worker failure must not resurrect the job.
+        with db.read(self.db_path) as conn:
+            cur_status = conn.execute("SELECT status FROM jobs WHERE id=?",
+                                      (job["id"],)).fetchone()
+        if cur_status is not None and cur_status["status"] == "cancelled":
+            self._settle_cancelled(job, kind)
+            return
         col = "gen" if kind == "generation" else "val"
         state_col = "generation_state" if kind == "generation" else "validation_state"
         with db.tx(self.db_path) as conn:
@@ -179,7 +251,8 @@ class Dispatcher:
             if retryable and attempts < 4:
                 conn.execute(
                     f"UPDATE jobs SET {state_col}='pending', {col}_lease_until=NULL,"
-                    f" {col}_retry_at=?, status=?, updated_at=? WHERE id=?",
+                    f" {col}_retry_at=?, status=?, updated_at=? WHERE id=?"
+                    " AND status<>'cancelled'",
                     (db.now() + 0.3, "accepted" if kind == "generation" else "generated",
                      db.now(), job["id"]),
                 )
@@ -189,7 +262,7 @@ class Dispatcher:
                 conn.execute(
                     f"UPDATE jobs SET {state_col}='failed', {col}_lease_until=NULL,"
                     f" {col}_version_used=?, result=?, status='failed', updated_at=?"
-                    " WHERE id=?",
+                    " WHERE id=? AND status<>'cancelled'",
                     (job["accepted_version"],
                      json.dumps({"error": error}), db.now(), job["id"]),
                 )
@@ -197,18 +270,30 @@ class Dispatcher:
                                           "error": error, "retryable": retryable})
         self.log("step_error", job_id=job["id"], step=kind, error=error)
 
-    def _release_claim(self, job: dict, kind: str, reason: str) -> None:
+    def _release_claim(self, job: dict, kind: str, reason: str) -> bool:
+        """Put a claimed step back to pending (instance busy / load rejected).
+
+        Returns False when the job was cancelled in the meantime and the release
+        was suppressed -- the caller must not retry the step.
+        """
         col = "gen" if kind == "generation" else "val"
         state_col = "generation_state" if kind == "generation" else "validation_state"
         with db.tx(self.db_path) as conn:
-            conn.execute(
+            cur = conn.execute(
                 f"UPDATE jobs SET {state_col}='pending', {col}_lease_until=NULL,"
-                f" {col}_retry_at=?, status=?, updated_at=? WHERE id=?",
+                f" {col}_retry_at=?, status=?, updated_at=? WHERE id=?"
+                " AND status<>'cancelled'",
                 (db.now() + 0.15,
                  "accepted" if kind == "generation" else "generated",
                  db.now(), job["id"]),
             )
-
+            if cur.rowcount == 0:
+                db.event(conn, "claim_release_suppressed",
+                         {"job_id": job["id"], "step": kind, "reason": reason})
+        if cur.rowcount == 0:
+            self._settle_cancelled(job, kind)
+            return False
+        return True
 
     def _run_step(self, job: dict, kind: str) -> bool:
         service = "generator" if kind == "generation" else "validator"
@@ -244,6 +329,7 @@ class Dispatcher:
 
     def _execute(self, job: dict, kind: str, service: str, version: str,
                  inst: Instance) -> bool:
+        registered = False
         try:
             if not self._ensure_version(inst, version):
                 inst.errors += 1
@@ -276,24 +362,45 @@ class Dispatcher:
             else:
                 req["fail"] = bool(json.loads(job["payload"]).get("fail_generation", False))
             # Count the attempt and record the started/lease only here, at the
-            # moment the instance is actually about to execute the call.
+            # moment the instance is actually about to execute the call.  The
+            # status guard is the last cancel checkpoint before touching the
+            # worker: if a cancel committed while we were selecting/loading,
+            # no new call is dispatched and the step is reconciled to cancelled.
             with db.tx(self.db_path) as conn:
                 col = "gen" if kind == "generation" else "val"
                 state_col = "generation_state" if kind == "generation" else "validation_state"
-                conn.execute(
+                cur = conn.execute(
                     f"UPDATE jobs SET {col}_attempts={col}_attempts+1,"
-                    f" {col}_started_at=?, {col}_lease_until=?, {state_col}='running'"
-                    " WHERE id=?",
-                    (db.now(), db.now() + LEASE_SECONDS, job["id"]),
+                    f" {col}_started_at=?, {col}_lease_until=?, {state_col}='running',"
+                    f" {col}_instance=? WHERE id=? AND status<>'cancelled'",
+                    (db.now(), db.now() + LEASE_SECONDS, inst.key, job["id"]),
                 )
+                if cur.rowcount == 0:
+                    db.event(conn, "dispatch_suppressed_cancelled",
+                              {"job_id": job["id"], "step": kind, "instance": inst.key})
+            if cur.rowcount == 0:
+                self._settle_cancelled(job, kind, inst)
+                return False
             inst.calls += 1
+            with self._active_lock:
+                self.active_calls[job["id"]] = inst
+                registered = True
             code, body = inst.request("POST", path, req, timeout=120.0)
+            if code == 200 and body.get("cancelled"):
+                # The worker aborted its slow call at the cancel signal and did
+                # not publish a result.  The cancel commit already owns the job.
+                self._settle_cancelled(job, kind, inst)
+                return True
             if code == 200:
                 body["load_performed"] = self._last_load_for.get(inst.key) is True
                 if kind == "generation":
-                    self._finish_generation(job, inst, body)
+                    committed = self._finish_generation(job, inst, body)
                 else:
-                    self._finish_validation(job, inst, body)
+                    committed = self._finish_validation(job, inst, body)
+                if not committed:
+                    # Cancel beat this completion's commit (CAS lost): settle the
+                    # still-'running' step to 'cancelled' and discard the result.
+                    self._settle_cancelled(job, kind, inst)
                 return True
             self._fail(job, kind, body.get("error", f"http {code}"), retryable=code >= 500)
             return False
@@ -302,7 +409,33 @@ class Dispatcher:
             self._fail(job, kind, f"instance unreachable: {exc}", retryable=True)
             return False
         finally:
+            if registered:
+                with self._active_lock:
+                    self.active_calls.pop(job["id"], None)
             inst.gate.release()
+
+    def request_cancel(self, job_id: str, reason: str | None = None,
+                      by: str = "operator") -> dict[str, Any]:
+        """Commit the cancel in SQLite, then best-effort abort the live call.
+
+        The DB transition is the source of truth and happens first; the worker
+        signal only makes an in-flight slow call return early so its instance is
+        freed before the call's original deadline.  A lost signal is harmless:
+        the completion CAS and restart recovery enforce the same terminal state.
+        """
+        job = control.cancel_job(self.db_path, job_id, reason=reason, by=by)
+        with self._active_lock:
+            inst = self.active_calls.get(job_id)
+        if inst is not None:
+            try:
+                code, body = inst.request("POST", "/cancel", {"job_id": job_id},
+                                          timeout=3.0)
+                self.log("cancel_signal", job_id=job_id, instance=inst.key,
+                         code=code, matched=body.get("matched"))
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                self.log("cancel_signal_failed", job_id=job_id,
+                         instance=inst.key, error=str(exc))
+        return job
 
     def _ensure_version(self, inst: Instance, version: str) -> bool:
         """Ensure the instance holds `version`, reusing an existing load.
@@ -364,7 +497,8 @@ class Dispatcher:
                 self.stop.wait(self.poll)
 
     def start(self) -> None:
-        db.rewind_incomplete_steps(self.db_path)
+        db.rewind_incomplete_steps(self.db_path, logger=self.log)
+        db.recover_cancelled_steps(self.db_path, logger=self.log)
         for n in range(self.threads):
             t = threading.Thread(target=self._worker, name=f"sched-{n}", daemon=True)
             t.start()
@@ -408,6 +542,8 @@ ROUTES = [
     ("POST", r"/release", "release"),
     ("POST", r"/release/(\d+)", "release_action"),
     ("POST", r"/jobs", "accept"),
+    ("POST", r"/jobs/(\w+)/cancel", "job_cancel"),
+    ("GET", r"/jobs/(\w+)/artifact", "job_artifact"),
     ("GET", r"/jobs/(\w+)", "job_get"),
 ]
 
@@ -463,6 +599,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             if name == "job_get":
                 job = control.get_job(d.db_path, args[0])
                 return self._send(200 if job else 404, {"job": job} if job else {"error": "not found"})
+            if name == "job_artifact":
+                return self._send(200, control.get_job_artifact(d.db_path, args[0]))
             if name == "status":
                 return self._send(200, d.snapshot())
             if name == "events":
@@ -513,6 +651,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                     hold_ms=int(body.get("hold_ms", -1)),
                 )
                 return self._send(202, out)
+            if name == "job_cancel":
+                job = d.request_cancel(
+                    args[0],
+                    reason=body.get("reason"),
+                    by=body.get("by", "operator"),
+                )
+                return self._send(200, {"ok": True, "cancelled": True, "job": job})
         except control.ControlError as exc:
             return self._send(exc.status, {"error": str(exc)})
         except Exception as exc:  # never drop the connection on a bad request

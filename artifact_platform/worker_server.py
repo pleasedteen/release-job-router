@@ -91,9 +91,15 @@ class WorkerState:
         self.load_count = 0
         self.calls = 0
         self.current_call: str | None = None
+        self.current_job_id: str | None = None
+        # Set by POST /cancel to ask the in-flight call to abort its delay early.
+        # Replaced for every call; /cancel does not take self.lock (the call holds
+        # it for its whole duration), so the signal can always be delivered.
+        self.cancel_event: threading.Event | None = None
         self.sleeping = False
 
     def status(self) -> dict[str, Any]:
+        cancel_event = self.cancel_event  # snapshot: the call thread may clear it
         return {
             "instance": self.instance,
             "service": self.service,
@@ -102,8 +108,20 @@ class WorkerState:
             "calls": self.calls,
             "busy": self.current_call is not None,
             "current_call": self.current_call,
+            "current_job_id": self.current_job_id,
+            "cancel_requested": cancel_event is not None and cancel_event.is_set(),
             "sleeping": self.sleeping,
         }
+
+
+def _interruptible_sleep(event: threading.Event | None, seconds: float) -> bool:
+    """Sleep for `seconds` unless `event` is set.  Returns True if cancelled."""
+    if seconds <= 0:
+        return event is not None and event.is_set()
+    if event is None:
+        time.sleep(seconds)
+        return False
+    return event.wait(timeout=seconds)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -134,6 +152,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._send(400, {"error": "bad json"})
         try:
+            # Cancel is delivered on its own connection/thread and must never
+            # queue behind the lock held by the slow call it is meant to abort.
+            if self.path == "/cancel":
+                return self._handle_cancel(req)
             # The instance executes one call at a time.  The dispatcher already
             # serialises calls, but this server-side lock guarantees the
             # invariant even if two requests arrive concurrently.
@@ -147,6 +169,24 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive
             return self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
         self._send(404, {"error": "not found"})
+
+    # -- cancel ------------------------------------------------------------
+    def _handle_cancel(self, req):
+        st = self.state
+        job_id = req.get("job_id")
+        event = st.cancel_event  # keep the event alive if the call ends now
+        matched = False
+        if event is not None and (
+            not job_id or st.current_job_id in (None, job_id)
+        ):
+            event.set()
+            matched = True
+        return self._send(200, {
+            "ok": True,
+            "matched": matched,
+            "job_id": st.current_job_id,
+            "busy": st.current_call is not None,
+        })
 
     # -- load --------------------------------------------------------------
     def _handle_load(self, req):
@@ -171,6 +211,9 @@ class Handler(BaseHTTPRequestHandler):
         st = self.state
         job_id = req.get("job_id", "?")
         version = req.get("version")
+        cancel_event = threading.Event()
+        st.cancel_event = cancel_event
+        st.current_job_id = job_id
         st.current_call = f"generate:{job_id}"
         try:
             if st.loaded_version != version:
@@ -182,7 +225,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(500, {"error": "generation forced failure"})
             payload = req.get("payload")
             attempt = int(req.get("attempt", 1))
-            time.sleep(max(0, int(req.get("delay_ms", 0))) / 1000.0)
+            delay_s = max(0, int(req.get("delay_ms", 0))) / 1000.0
+            if _interruptible_sleep(cancel_event, delay_s):
+                # Cancel landed during the slow phase: abort before any artifact
+                # is computed or published.  The dispatcher treats this as a
+                # cancelled call and never commits a result for the job.
+                return self._send(200, {
+                    "cancelled": True, "job_id": job_id,
+                    "instance": st.instance, "service": st.service,
+                })
             result = _compute("generator", version, payload, attempt)
             body = _artifact_body(job_id, version, result["artifact"])
             os.makedirs(st.artifacts_dir, exist_ok=True)
@@ -200,12 +251,17 @@ class Handler(BaseHTTPRequestHandler):
             })
         finally:
             st.current_call = None
+            st.current_job_id = None
+            st.cancel_event = None
 
     # -- validate ----------------------------------------------------------
     def _handle_validate(self, req):
         st = self.state
         job_id = req.get("job_id", "?")
         version = req.get("version")
+        cancel_event = threading.Event()
+        st.cancel_event = cancel_event
+        st.current_job_id = job_id
         st.current_call = f"validate:{job_id}"
         try:
             if st.loaded_version != version:
@@ -224,7 +280,12 @@ class Handler(BaseHTTPRequestHandler):
                     f"bound version is {version!r}")})
             payload = req.get("payload")
             attempt = int(req.get("attempt", 1))
-            time.sleep(max(0, int(req.get("delay_ms", 0))) / 1000.0)
+            delay_s = max(0, int(req.get("delay_ms", 0))) / 1000.0
+            if _interruptible_sleep(cancel_event, delay_s):
+                return self._send(200, {
+                    "cancelled": True, "job_id": job_id,
+                    "instance": st.instance, "service": st.service,
+                })
             result = _compute("validator", version, payload, attempt)
             result["artifact_digest"] = artifact["artifact"]["digest"]
             return self._send(200, {
@@ -234,6 +295,8 @@ class Handler(BaseHTTPRequestHandler):
             })
         finally:
             st.current_call = None
+            st.current_job_id = None
+            st.cancel_event = None
 
 
 class Server(ThreadingHTTPServer):

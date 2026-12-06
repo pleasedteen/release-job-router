@@ -32,6 +32,102 @@ class ControlError(Exception):
         self.status = status
 
 
+# Job statuses from which an operator may cancel.  'completed' and 'failed'
+# are already terminal; 'cancelled' is terminal too and cancel is idempotent.
+CANCELLABLE_STATUSES = ("accepted", "generating", "generated", "validating")
+TERMINAL_JOB_STATUSES = ("completed", "failed", "cancelled")
+
+
+def _cancel_stage(row: Any) -> str:
+    """Which phase a job is in at the moment of cancellation."""
+    if row["status"] == "validating" or row["validation_state"] == "running":
+        return "validation"
+    if row["status"] == "generating" or row["generation_state"] == "running":
+        return "generation"
+    if row["generation_state"] == "pending":
+        return "generation-queue"
+    if row["validation_state"] == "pending":
+        return "validation-queue"
+    return row["status"] or "unknown"
+
+
+def cancel_job(
+    path: str,
+    job_id: str,
+    reason: str | None = None,
+    by: str = "operator",
+) -> dict[str, Any]:
+    """Cancel a job that is queued, generating or validating.
+
+    The terminal transition is a single conditional UPDATE guarded by the job's
+    current status, so it arbitrates atomically against a completion commit:
+    whichever terminal transaction commits first wins.  Pending step states are
+    flipped to 'cancelled' immediately (the scheduler only claims 'pending'); a
+    step that is 'running' (a worker call in flight) is left for the dispatcher's
+    post-call reconciliation -- its late result is rejected by the completion
+    CAS.  The dispatcher additionally signals the worker to abort the slow call.
+
+    Cancelling an already-cancelled job is idempotent and returns the stored
+    cancellation.  Cancelling a completed/failed job raises ControlError 409.
+    """
+    t = db.now()
+    with db.tx(path) as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise ControlError(f"job {job_id} not found", 404)
+        if row["status"] == "cancelled":
+            return _job_row(row)
+        if row["status"] in ("completed", "failed"):
+            raise ControlError(
+                f"job {job_id} is already {row['status']}; terminal state cannot be cancelled",
+                409,
+            )
+        stage = _cancel_stage(row)
+        cur = conn.execute(
+            """UPDATE jobs SET status='cancelled',
+                   cancel_requested_at=COALESCE(cancel_requested_at, ?),
+                   cancelled_at=?, cancel_stage=?, cancel_reason=?, cancel_by=?,
+                   generation_state=CASE WHEN generation_state='pending'
+                                          THEN 'cancelled' ELSE generation_state END,
+                   validation_state=CASE WHEN validation_state='pending'
+                                          THEN 'cancelled' ELSE validation_state END,
+                   updated_at=?
+               WHERE id=? AND status IN ('accepted','generating','generated','validating')""",
+            (t, t, stage, reason, by, t, job_id),
+        )
+        if cur.rowcount == 0:
+            # A completion transaction committed between our SELECT and UPDATE.
+            fresh = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            won = fresh["status"] if fresh else "gone"
+            raise ControlError(
+                f"job {job_id} reached terminal state {won!r} before the cancel commit; "
+                "the first committed terminal state wins",
+                409,
+            )
+        db.event(conn, "job_cancelled", {
+            "job_id": job_id, "stage": stage, "reason": reason, "by": by,
+            "accepted_version": row["accepted_version"],
+        })
+        fresh = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return _job_row(fresh)
+
+
+def get_job_artifact(path: str, job_id: str) -> dict[str, Any]:
+    """Return the committed artifact file for a job (still queryable after cancel)."""
+    job = get_job(path, job_id)
+    if job is None:
+        raise ControlError(f"job {job_id} not found", 404)
+    artifact_path = job.get("artifact_path")
+    if not artifact_path:
+        raise ControlError(f"job {job_id} has no committed artifact", 404)
+    try:
+        with open(artifact_path, "r", encoding="utf-8") as fh:
+            artifact = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ControlError(f"artifact for job {job_id} is unreadable: {exc}", 409)
+    return {"job_id": job_id, "artifact_path": artifact_path, "artifact": artifact}
+
+
 def _entrypoint_versions(conn, ids: list[str]) -> dict[str, dict[str, str]]:
     rows = conn.execute(
         "SELECT id, name, current_version FROM entrypoints WHERE id IN (%s)"
@@ -398,9 +494,13 @@ def platform_status(path: str) -> dict[str, Any]:
             "entrypoint_id": j["entrypoint_id"],
             "status": j["status"],
             "accepted_version": j["accepted_version"],
+            "cancelled_at": j.get("cancelled_at"),
+            "cancel_stage": j.get("cancel_stage"),
+            "cancel_reason": j.get("cancel_reason"),
+            "artifact_path": j.get("artifact_path"),
             "generation": {"state": j["generation_state"], "version_used": j["gen_version_used"],
-                           "instance": j["gen_instance"]},
+                           "instance": j["gen_instance"], "attempts": j["gen_attempts"]},
             "validation": {"state": j["validation_state"], "version_used": j["val_version_used"],
-                           "instance": j["val_instance"]},
+                           "instance": j["val_instance"], "attempts": j["val_attempts"]},
         } for j in jobs],
     }

@@ -7,7 +7,7 @@
 纯 Python 3.11 标准库实现，持久化使用本机 SQLite（WAL 模式），无第三方依赖。
 
 ```
-python3 scripts/drill.py          # 一条命令，约 40 秒，打印可读结论
+python3 scripts/drill.py          # 一条命令，约 56 秒，打印可读结论
 ```
 
 ---
@@ -35,8 +35,8 @@ python3 -m artifact_platform.cli rollback 1
 python3 -m artifact_platform.cli watch        # 实时看版本/批次/作业进度
 ```
 
-`scripts/drill.py` 会启动全部进程、跑完 19 个断言、再关闭进程；退出码 0 表示全部通过。
-它在 80 秒内完成（实测约 43 秒）。
+`scripts/drill.py` 会启动全部进程、跑完 27 个断言、再关闭进程；退出码 0 表示全部通过。
+它在 80 秒内完成（实测约 56 秒）。
 
 ---
 
@@ -100,6 +100,53 @@ dispatcher 每次执行一步时：
 
 慢调用只占用它自己那个实例；调度立即尝试另一个实例。
 
+### 实例摘流（drain）：停止接单但仍可查询进度
+
+运维在**慢校验仍在跑**时也能让某个实例停止接单，并立刻拿到确认；确认之后该实例
+不会再开始任何新校验，但已经开始的调用不受影响，继续执行到出结果。
+
+状态机（SQLite `instance_states.key/service/state`，跨 dispatcher / 实例重启持久）：
+
+```
+active --request drain--> draining --ack--> draining --call 返回且无在途--> drained --resume--> active
+```
+
+- **确认（ack）**：`POST /instances/{key}/drain` 直接返回 `acked: true`，即使该实例
+  正在执行慢调用。确认与「启动新调用」在同一个 `inst.admit` 锁下提交，因此确认返回后
+  不会再有新调用开始；若某调度线程在确认前已经完成装载并把步骤挂到该实例，它在真正
+  发出业务调用前还会再检查一次，检查到 drain 就把步骤改派。
+- **已换载但未开跑 → 改派**：如果某步骤已经在该实例上完成 `/load`（装载了所需版本）
+  但业务调用还没开始，而此刻 drain 被确认，则把该步骤退回 pending，连同绑定的
+  `accepted_version` 不变，由另一个可用实例重新领取。事件
+  `step_rerouted_before_start` 记录 job、实例、版本与当时已装载的版本。
+- **已开跑 → 继续执行**：drain 只影响「是否开始新调用」，进行中的调用照常完成；
+  作业完成后仍可 `GET /jobs/{id}` 查到结果。
+- **可停机（safe to stop）**：只有该实例**没有在途调用**（调度侧 token 为 None，且
+  `/health` 报 `busy=false`）时，才会从 `draining` 变为 `drained`。因此「先看到作业查询
+  有结果，再报告可停机」在时间上成立（D4 断言 `drained_at >= 作业 completed 的 updated_at`）。
+- **排空期间同类空闲实例继续处理**：只要同类还有 `active` 实例，到期（
+  `validation_not_before<=now`）的作业就继续被领取，并且仍使用**受理时绑定**的版本；
+  运行中把校验压后到重启之后也一样（D5、D6）。
+- **调度重启后仍能查询并继续排空**：drain 状态与未完成作业都在 SQLite 里；重启后
+  `/instances` 仍然显示原状态，对新作业的接受与排空继续，对已 drained 实例再次
+  `drain` 是幂等的并返回 `acked`（D6）。
+- **实例停机再启动**：进程重启不改变持久化 drain 状态，所以实例健康后仍**不接单**；
+  只有显式 `POST /instances/{key}/resume`（CLI `instance-resume`）才把它放回 `active`
+  重新接单（D8）。若同类所有实例都被 drained，作业留在队列里（`accepted`/`generated`），
+  不会失败；恢复任一实例后继续处理（D7）。
+
+CLI：
+
+```bash
+python3 -m artifact_platform.cli instances                    # 各实例 drain 状态
+python3 -m artifact_platform.cli drain validator-a            # 请求摘流并等待确认
+python3 -m artifact_platform.cli instance-safe-to-stop validator-a   # 退出码 0 = 可停机
+python3 -m artifact_platform.cli instance-resume validator-a  # 显式恢复接单
+```
+
+> 演练用 `POST /instances/{key}/pre-start-delay`（毫秒）为 D3 制造「已换载未开跑」的
+> 确定性窗口；正常运行不设置该值。
+
 ### 幂等与重启安全
 
 生成/校验结果是 `(作业, 绑定版本, 载荷, 尝试序号)` 的纯函数，且制品写入用临时文件 +
@@ -157,8 +204,13 @@ python3 scripts/drill.py --verbose  # 结束前额外打印最终状态表（入
 [PASS] T6 slow call on one instance does not stall the other
        normal job completed on validator-b in 4.1s while slow job still validating
 ...
-DRILL RESULT: 19/19 checks passed in 43.1s
-  within the 80 s budget (43.1s)
+[PASS] D1 drain is acknowledged while a slow validation still runs; the in-flight call keeps running
+       acked validator-a in 0.027s with in-flight validation:…; job still validating
+[PASS] D3 a step that already switched load but had not started is re-routed on drain; its accepted-bound version is preserved
+       validator-a loaded v1 but did not start; re-routed and validated on validator-b under v1
+...
+DRILL RESULT: 27/27 checks passed in 55.7s
+  within the 80 s budget (55.7s)
 ```
 
 失败时退出码非 0，并打印未通过项及断言信息。
@@ -171,7 +223,7 @@ DRILL RESULT: 19/19 checks passed in 43.1s
 artifact_platform/
   db.py             SQLite 模式、事务、事件、重启恢复
   control.py        放行/暂停/恢复/回退 状态机、受理作业、状态查询
-  dispatcher.py     调度线程、实例选择、HTTP API、/status
+  dispatcher.py     调度线程、实例选择、摘流/改派、HTTP API、/status
   worker_server.py  生成/校验实例（单线程，单版本装载）
   lab.py            进程编排（测试与脚本共用）
   cli.py            运维命令行
@@ -190,3 +242,7 @@ scripts/start_lab.sh 手动启动
 | POST | `/jobs` | 受理作业（可带 `gen_delay_ms`、`val_delay_ms`、`validation_not_before`） |
 | POST | `/release` | 开启一轮（`target_version`、`entrypoints`、`batch_size`） |
 | POST | `/release/{id}` | `action` = `pause` / `resume` / `next` / `rollback` |
+| GET | `/instances` | 各实例 drain 状态、在途调用、已装载版本 |
+| POST | `/instances/{key}/drain` | 请求摘流并立即返回确认（`acked`、`in_flight`、`safe_to_stop`） |
+| POST | `/instances/{key}/resume` | 显式恢复接单（唯一能重新放回 active 的入口） |
+| POST | `/instances/{key}/pre-start-delay` | 演练专用：制造「已换载未开跑」窗口 |

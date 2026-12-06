@@ -4,6 +4,17 @@
 Runs the whole lab locally (2 generator + 2 validator instances + dispatcher)
 and exercises every behaviour from the brief, printing a readable verdict.
 
+Besides the release/rollback matrix it exercises the operator drain handshake:
+
+  request drain -> immediate ack (even with a slow validation still running)
+  -> no new call starts on that instance -> a job that had switched version but
+  not yet started is re-routed to the peer -> an already-started call is left
+  to finish -> the instance only becomes "safe to stop" after its job query
+  shows a result -> the remaining instance drains queued jobs at their
+  accepted-bound version -> dispatcher restart keeps draining states -> a
+  drained instance stays out of rotation after a process restart too -> only an
+  explicit resume brings it back.
+
 Usage:
     python3 scripts/drill.py [--config config/local.json] [--run-dir .run]
 
@@ -69,6 +80,34 @@ def wait_versions(lab: Lab, expected: dict[str, str], timeout: float = 10.0) -> 
         if time.time() > deadline:
             raise AssertionError(f"expected {expected}, got {got}")
         time.sleep(0.1)
+
+
+def instance_row(lab: Lab, key: str) -> dict:
+    return lab.api("GET", "/instances")["instances"][key]
+
+
+def wait_instance(lab: Lab, key: str, predicate: Callable[[dict], bool],
+                  timeout: float = 30.0) -> dict:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = instance_row(lab, key)
+        if predicate(last):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"instance {key} did not reach state; last={last}")
+
+
+def versions_of(lab: Lab) -> dict[str, str]:
+    return lab.current_versions()
+
+
+def events_of(lab: Lab, kind: str) -> list[dict]:
+    out = []
+    for e in lab.api("GET", "/events")["events"]:
+        if e["kind"] == kind:
+            out.append(json.loads(e["detail"]))
+    return out
 
 
 def wait_state(lab: Lab, job_id: str, predicate: Callable[[dict], bool],
@@ -418,6 +457,222 @@ def _scenario(lab: Lab) -> None:
         eff = ", ".join(f"{e['id']}={e['current_version']}" for e in s["entrypoints"])
         return "effective versions: " + eff
 
+    @check("D1 drain is acknowledged while a slow validation still runs; "
+           "the in-flight call keeps running")
+    def _d1():
+        slow = lab.accept("eu-orders", {"case": "D1-slow-inflight"},
+                          val_delay_ms=5000, hold_ms=0)
+        CTX["d1_job"] = slow["job_id"]
+        # Find the instance that actually picked up this job, deterministically.
+        token = f"validation:{slow['job_id']}"
+        key = None
+        deadline = time.time() + 20
+        while time.time() < deadline and key is None:
+            for row in lab.api("GET", "/instances")["instances"].values():
+                if row.get("in_flight") == token:
+                    key = row["key"]
+                    break
+            time.sleep(0.05)
+        assert key is not None, "no instance picked up the slow job"
+        CTX["d1_key"] = key
+        CTX["d1_peer"] = "validator-b" if key == "validator-a" else "validator-a"
+        t0 = time.time()
+        out = lab.api("POST", f"/instances/{key}/drain", {})
+        assert out["acked"], out
+        assert out["state"] == "draining", out
+        assert not out["safe_to_stop"], out
+        assert out["in_flight"] == f"validation:{slow['job_id']}", out
+        jd = job(lab, slow["job_id"])
+        assert jd["validation_state"] == "running", jd
+        CTX["d1_drain_latency"] = round(time.time() - t0, 3)
+        assert CTX["d1_drain_latency"] < 1.0, CTX["d1_drain_latency"]
+        return (f"acked {key} in {CTX['d1_drain_latency']}s with "
+                f"in-flight {out['in_flight']}; job still validating")
+
+    @check("D2 after the ack no new call starts on the drained instance, and "
+           "the in-flight call finishes there")
+    def _d2():
+        key, peer = CTX["d1_key"], CTX["d1_peer"]
+        normal = lab.accept("apac-orders", {"case": "D2-normal"}, hold_ms=0)
+        CTX["d2_job"] = normal["job_id"]
+        nd = lab.wait_job(normal["job_id"], timeout=25)
+        assert nd["status"] == "completed", nd
+        assert nd["val_instance"] == peer, nd             # never the drained one
+        assert nd["val_version_used"] == nd["accepted_version"], nd
+        # The drained instance had no extra call placed on it; its one slow
+        # call completed exactly there.
+        slow = lab.wait_job(CTX["d1_job"], timeout=20)
+        assert slow["status"] == "completed", slow
+        assert slow["val_instance"] == key, slow
+        assert slow["val_version_used"] == slow["accepted_version"], slow
+        # Retirement happens only after the in-flight call returns; capture it
+        # before D3 resumes the instance again.
+        row = wait_instance(lab, key, lambda r: r["state"] == "drained", 15)
+        CTX["d1_drained_row"] = dict(row)
+        CTX["d1_slow_job"] = dict(slow)
+        return (f"new job ran on {peer} while {key} only finished its own "
+                f"in-flight job, under {slow['val_version_used']}")
+
+    @check("D3 a step that already switched load but had not started is "
+           "re-routed on drain; its accepted-bound version is preserved")
+    def _d3():
+        key, peer = CTX["d1_key"], CTX["d1_peer"]
+        # Bring `key` back only for the purpose of this reroute proof; the peer
+        # is taken out so the scheduler must choose `key`.
+        out = lab.api("POST", f"/instances/{key}/resume", {})
+        assert out["state"] == "active", out
+        pout = lab.api("POST", f"/instances/{peer}/drain", {})
+        assert pout["acked"], pout
+        # Hold a step on `key` after its version load, before its call starts.
+        lab.api("POST", f"/instances/{key}/pre-start-delay", {"ms": 900})
+        j = lab.accept("us-orders", {"case": "D3-pre-start"}, hold_ms=0)
+        CTX["d3_job"] = j["job_id"]
+        token = f"validation:{j['job_id']}"
+        # The step is attached to `key` (load switched) but has not started.
+        wait_instance(lab, key, lambda r: r["in_flight"] == token, 15)
+        loaded = instance_row(lab, key)["loaded_version"]
+        assert loaded == j["accepted_version"], (loaded, j)
+        drain = lab.api("POST", f"/instances/{key}/drain", {})
+        assert drain["acked"], drain
+        lab.api("POST", f"/instances/{key}/pre-start-delay", {"ms": 0})
+        # Both validators are now out: the step cannot start anywhere and waits.
+        wait_state(lab, j["job_id"],
+                   lambda r: r["validation_state"] == "pending"
+                   and r["val_attempts"] == 0, 10)
+        reroutes = [e for e in events_of(lab, "step_rerouted_before_start")
+                    if e["job_id"] == j["job_id"]]
+        assert reroutes, "no pre-start reroute was recorded"
+        ev = reroutes[0]
+        assert ev["instance"] == key and ev["loaded_version"] == loaded, ev
+        # An explicit resume of the peer lets the queued step run there, still
+        # on the accepted-bound version.
+        out = lab.api("POST", f"/instances/{peer}/resume", {})
+        assert out["state"] == "active", out
+        jd = lab.wait_job(j["job_id"], timeout=25)
+        assert jd["status"] == "completed", jd
+        assert jd["val_instance"] == peer, jd
+        assert jd["val_version_used"] == j["accepted_version"], jd
+        return (f"{key} loaded {loaded} but did not start; re-routed and validated "
+                f"on {peer} under {jd['val_version_used']}")
+
+    @check("D4 safe-to-stop is reported only once the job query shows a result")
+    def _d4():
+        key = CTX["d1_key"]
+        row = CTX["d1_drained_row"]
+        slow = CTX["d1_slow_job"]
+        assert row["drain_acked_at"] is not None, row
+        assert row["drained_at"] is not None, row
+        # The retirement must not predate the in-flight job's committed result.
+        assert row["drained_at"] >= slow["updated_at"], (row, slow["updated_at"])
+        assert lab.api("GET", f"/jobs/{slow['job_id']}")["job"]["status"] == "completed"
+        return (f"{key} safe to stop {row['drained_at'] - slow['updated_at']:.2f}s "
+                f"after job {slow['job_id'][:8]} showed completed")
+
+    @check("D5 the idle peer keeps serving due jobs at their acceptance-bound "
+           "versions while the other instance drains")
+    def _d5():
+        peer = CTX["d1_peer"]
+        assert instance_row(lab, peer)["state"] == "active"
+        versions = lab.current_versions()
+        picked = []
+        for ver in sorted(set(versions.values())):
+            ep = next(e for e, v in versions.items() if v == ver)
+            picked.append(lab.accept(ep, {"case": f"D5-peer-{ep}"}, hold_ms=0))
+        done = []
+        for a in picked:
+            jd = lab.wait_job(a["job_id"], timeout=25)
+            assert jd["status"] == "completed", jd
+            assert jd["val_instance"] == peer, jd
+            assert jd["val_version_used"] == jd["accepted_version"], jd
+            done.append(f"{jd['job_id'][:8]}@{jd['val_version_used']}")
+        assert instance_row(lab, CTX["d1_key"])["state"] == "drained"
+        return f"served on {peer}: " + ", ".join(done)
+
+    @check("D6 dispatcher restart preserves drain state; a due job is drained "
+           "after restart on the surviving peer at its bound version")
+    def _d6():
+        key, peer = CTX["d1_key"], CTX["d1_peer"]
+        held = lab.accept("eu-orders", {"case": "D6-due-after-restart"},
+                          validation_not_before=time.time() + 3.0)
+        CTX["d6_job"] = held["job_id"]
+        assert held["accepted_version"] == versions_of(lab)["eu-orders"], held
+        lab.stop_dispatcher()
+        lab.start_dispatcher()
+        rows = lab.api("GET", "/instances")["instances"]
+        assert rows[key]["state"] == "drained", rows[key]
+        assert rows[peer]["state"] == "active", rows[peer]
+        again = lab.api("POST", f"/instances/{key}/drain", {})
+        assert again["acked"] and again["safe_to_stop"], again   # continue draining
+        jd = lab.wait_job(held["job_id"], timeout=25)
+        assert jd["status"] == "completed", jd
+        assert jd["val_instance"] == peer, jd
+        assert jd["val_version_used"] == jd["accepted_version"], jd
+        return (f"after restart {key}=drained, {peer}=active; job drained on "
+                f"{peer} under {jd['val_version_used']}")
+
+    @check("D7 with every validator drained queued jobs wait (never fail); "
+           "an explicit resume drains them at their bound versions")
+    def _d7():
+        peer, key = CTX["d1_peer"], CTX["d1_key"]
+        out = lab.api("POST", f"/instances/{peer}/drain", {})
+        assert out["acked"] and out["safe_to_stop"], out
+        queued = [lab.accept("internal-batch", {"case": f"D7-queued-{i}"}, hold_ms=0)
+                  for i in range(2)]
+        CTX["d7_queued"] = [q["job_id"] for q in queued]
+        time.sleep(1.0)
+        for q in queued:
+            j = job(lab, q["job_id"])
+            assert j["status"] in ("accepted", "generated"), j
+            assert j["accepted_version"] == "v1", j
+            assert j["validation_state"] in ("pending", "running"), j
+        val_rows = {k: r for k, r in lab.api("GET", "/instances")["instances"].items()
+                    if r["service"] == "validator"}
+        assert all(r["state"] == "drained" for r in val_rows.values()), val_rows
+        out = lab.api("POST", f"/instances/{key}/resume", {})
+        assert out["state"] == "active", out
+        for jid in CTX["d7_queued"]:
+            jd = lab.wait_job(jid, timeout=25)
+            assert jd["status"] == "completed", jd
+            assert jd["val_instance"] == key, jd
+            assert jd["val_version_used"] == jd["accepted_version"], jd
+        return (f"all drained -> {len(CTX['d7_queued'])} jobs queued, none failed; "
+                f"resumed {key} and they completed under bound versions")
+
+    @check("D8 a drained instance stays out of rotation after its process "
+           "restarts; only an explicit resume re-admits it")
+    def _d8():
+        key, peer = CTX["d1_key"], CTX["d1_peer"]
+        # Take `key` back out so it can be the restart target; `peer` stays out.
+        lab.api("POST", f"/instances/{key}/drain", {})
+        wait_instance(lab, key, lambda r: r["state"] == "drained", 10)
+        lab.procs[key].stop()
+        lab.procs[key].start()
+        port = next(i["port"] for i in lab.instances() if i["key"] == key)
+        lab._wait_ready([f"http://127.0.0.1:{port}/health"])
+        row = instance_row(lab, key)
+        assert row["state"] == "drained", row
+        assert row["drain_acked_at"] is not None, row
+        # Only `peer` is active now; accept a job and it must go there.
+        out = lab.api("POST", f"/instances/{peer}/resume", {})
+        assert out["state"] == "active", out
+        j = lab.accept("partner-api", {"case": "D8-while-drained"}, hold_ms=0)
+        jd = lab.wait_job(j["job_id"], timeout=25)
+        assert jd["status"] == "completed", jd
+        assert jd["val_instance"] == peer, jd
+        assert jd["val_instance"] != key, jd
+        # Explicit resume is the only path back into rotation.
+        out = lab.api("POST", f"/instances/{key}/resume", {})
+        assert out["state"] == "active", out
+        later = lab.accept("partner-api", {"case": "D8-after-resume"}, hold_ms=0)
+        ld = lab.wait_job(later["job_id"], timeout=25)
+        assert ld["status"] == "completed", ld
+        assert ld["val_version_used"] == ld["accepted_version"], ld
+        val_st = {k: r for k, r in lab.api("GET", "/instances")["instances"].items()
+                  if r["service"] == "validator"}
+        assert all(r["state"] == "active" for r in val_st.values()), val_st
+        return (f"{key} restarted while drained and was skipped; explicit resume "
+                f"re-admitted it ({ld['val_instance']} served the next job)")
+
     @check("final: only the intentionally forced job failed")
     def _final():
         s = lab.status()
@@ -431,7 +686,8 @@ def _scenario(lab: Lab) -> None:
 
     checks = [
         _s0, _t1, _t2, _t3, _t4, _t5, _t6, _t7, _t8a, _t9, _t9b, _t10, _t11,
-        _t11b, _t11c, _t12, _t13, _t14, _final,
+        _t11b, _t11c, _t12, _t13, _t14,
+        _d1, _d2, _d3, _d4, _d5, _d6, _d7, _d8, _final,
     ]
     for fn in checks:
         fn()

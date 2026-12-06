@@ -9,6 +9,9 @@ Examples:
     python3 -m artifact_platform.cli release v2 --entrypoints eu-orders,us-orders --batch-size 2
     python3 -m artifact_platform.cli pause 1 / resume 1 / next 1 / rollback 1
     python3 -m artifact_platform.cli job <job-id>
+    python3 -m artifact_platform.cli instances
+    python3 -m artifact_platform.cli drain validator-a
+    python3 -m artifact_platform.cli instance-resume validator-a
 """
 
 from __future__ import annotations
@@ -73,10 +76,13 @@ def render_status(s: dict) -> str:
     lines.append("")
     lines.append("INSTANCES")
     for i in s.get("instances", []):
+        drain = i.get("drain_state", "active")
+        stop = " safe-to-stop" if i.get("safe_to_stop") else ""
         lines.append(
             f"  {i['instance']:<13} {i['service']:<10} "
             f"loaded={str(i.get('loaded_version')):<6} loads={i.get('load_count')} "
-            f"calls={i.get('calls')} busy={i.get('busy')}"
+            f"calls={i.get('calls')} busy={i.get('busy')} "
+            f"drain={drain}{stop}"
         )
     return "\n".join(lines)
 
@@ -115,6 +121,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p_job = sub.add_parser("job")
     p_job.add_argument("job_id")
+
+    sub.add_parser("instances")
+    p_drain = sub.add_parser("drain", help="stop new calls on one instance")
+    p_drain.add_argument("instance")
+    p_iresume = sub.add_parser("instance-resume",
+                               help="explicitly re-admit a drained instance")
+    p_iresume.add_argument("instance")
+    p_stop = sub.add_parser("instance-safe-to-stop",
+                            help="exit 0 when an instance can be stopped")
+    p_stop.add_argument("instance")
 
     args = ap.parse_args(argv)
     port = args.port
@@ -173,6 +189,33 @@ def main(argv: list[str] | None = None) -> int:
         out = call(port, "POST", f"/release/{args.round_id}", {"action": args.cmd})
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
+    if args.cmd == "instances":
+        print(json.dumps(call(port, "GET", "/instances"), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "drain":
+        out = call(port, "POST", f"/instances/{args.instance}/drain", {})
+        if "error" in out:
+            print(json.dumps(out, ensure_ascii=False))
+            return 2
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        if not out.get("acked"):
+            print("drain not acknowledged yet; the dispatcher reaper retries every 0.1 s",
+                  file=sys.stderr)
+        return 0
+    if args.cmd == "instance-resume":
+        out = call(port, "POST", f"/instances/{args.instance}/resume", {})
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if "error" not in out else 2
+    if args.cmd == "instance-safe-to-stop":
+        rows = call(port, "GET", "/instances")["instances"]
+        row = rows.get(args.instance)
+        if not row:
+            print(f"unknown instance {args.instance}", file=sys.stderr)
+            return 2
+        ok = row["state"] == "drained"
+        print(json.dumps({"instance": args.instance, "state": row["state"],
+                          "safe_to_stop": ok}, ensure_ascii=False))
+        return 0 if ok else 1
     if args.cmd == "job":
         print(json.dumps(call(port, "GET", f"/jobs/{args.job_id}")["job"],
                          ensure_ascii=False, indent=2))

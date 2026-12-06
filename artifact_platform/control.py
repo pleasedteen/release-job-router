@@ -20,6 +20,7 @@ Semantics implemented here:
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from typing import Any
 
@@ -317,6 +318,108 @@ def rollback_round(path: str, round_id: int) -> dict[str, Any]:
             "restored": restored,
             "cancelled": [e["entrypoint_id"] for e in cancelled],
         }
+
+
+# ---------------------------------------------------------------------------
+# Instance drain / explicit re-admission
+# ---------------------------------------------------------------------------
+
+def _instance_row(conn, key: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM instance_states WHERE key=?", (key,)).fetchone()
+    if row is None:
+        raise ControlError(f"unknown instance {key!r}", 404)
+    return row
+
+
+def request_drain(path: str, key: str) -> dict[str, Any]:
+    """Persist 'draining' for an instance.  Idempotent per instance.
+
+    The dispatcher turns this into an acknowledgement (``ack_drain``) once it
+    can guarantee no *new* call will be started on the instance; any call that
+    already started is left alone to finish.
+    """
+    t = db.now()
+    with db.tx(path) as conn:
+        row = _instance_row(conn, key)
+        if row["state"] == "active":
+            conn.execute(
+                "UPDATE instance_states SET state='draining', drain_requested_at=?,"
+                " drained_at=NULL, updated_at=? WHERE key=?",
+                (t, t, key),
+            )
+            db.event(conn, "instance_drain_requested", {"instance": key})
+        else:
+            conn.execute(
+                "UPDATE instance_states SET drain_requested_at="
+                "COALESCE(drain_requested_at, ?), updated_at=? WHERE key=?",
+                (t, t, key),
+            )
+        return dict(_instance_row(conn, key))
+
+
+def ack_drain(path: str, key: str, in_flight: str | None = None) -> dict[str, Any]:
+    """Record that the dispatcher has stopped placing new calls on the instance.
+
+    Deliberately independent of whether a call is still running: the operator
+    gets the confirmation immediately, and the same instance is never used for a
+    new call afterwards.
+    """
+    t = db.now()
+    with db.tx(path) as conn:
+        row = _instance_row(conn, key)
+        if row["state"] == "active":
+            raise ControlError(
+                f"instance {key!r} is still active; request a drain before acking", 409)
+        if row["drain_acked_at"] is None:
+            conn.execute(
+                "UPDATE instance_states SET drain_acked_at=?, updated_at=? WHERE key=?",
+                (t, t, key),
+            )
+            db.event(conn, "instance_drain_acked", {
+                "instance": key, "in_flight": in_flight, "state": row["state"],
+            })
+        return dict(_instance_row(conn, key))
+
+
+def mark_instance_drained(path: str, key: str) -> dict[str, Any]:
+    """The instance has no call in flight and will receive none: safe to stop."""
+    t = db.now()
+    with db.tx(path) as conn:
+        row = _instance_row(conn, key)
+        if row["state"] != "draining":
+            return dict(row)
+        conn.execute(
+            "UPDATE instance_states SET state='drained', drained_at=?, updated_at=?"
+            " WHERE key=?",
+            (t, t, key),
+        )
+        db.event(conn, "instance_drained", {"instance": key})
+        return dict(_instance_row(conn, key))
+
+
+def resume_instance(path: str, key: str) -> dict[str, Any]:
+    """Explicitly put an instance back into rotation.
+
+    This is the *only* transition that re-admits a drained instance: neither a
+    dispatcher restart nor a worker process restart changes the persisted state.
+    """
+    t = db.now()
+    with db.tx(path) as conn:
+        row = _instance_row(conn, key)
+        if row["state"] != "active":
+            conn.execute(
+                "UPDATE instance_states SET state='active', resumed_at=?, updated_at=?"
+                " WHERE key=?",
+                (t, t, key),
+            )
+            db.event(conn, "instance_resumed", {"instance": key})
+        return dict(_instance_row(conn, key))
+
+
+def instance_states(path: str) -> dict[str, dict[str, Any]]:
+    with db.read(path) as conn:
+        return {r["key"]: dict(r)
+                for r in conn.execute("SELECT * FROM instance_states ORDER BY key")}
 
 
 def list_entrypoints(path: str) -> list[dict[str, Any]]:

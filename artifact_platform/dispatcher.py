@@ -12,6 +12,12 @@ Key guarantees:
   that is busy or mid-reload is skipped; another instance is tried.
 * If no instance is free, the step is released back to pending and retried
   shortly -- no work is lost and slow calls only consume their own instance.
+* Draining an instance stops *new* calls on it but never interrupts a call that
+  already started; the operator is acknowledged immediately, a step that had
+  loaded a version but not started is re-routed, and the instance is only
+  reported safe to stop once it has no call in flight.  The drain state lives
+  in SQLite, so neither a dispatcher restart nor a worker restart re-admits it;
+  only an explicit resume does.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import control, db
@@ -43,6 +49,21 @@ class Instance:
         self.loads = 0
         self.calls = 0
         self.errors = 0
+        # Drain coordination.  `_in_flight` is the step token currently being
+        # executed on this instance (None when idle); `drain_acked_sent` makes
+        # the acknowledgement to the operator idempotent.
+        self._in_flight: str | None = None
+        # Held only around the "may a new call start? + mark it in flight"
+        # decision.  A drain acknowledgement is committed under this lock, so
+        # once the operator gets the ack no new call can begin on the instance;
+        # a call marked in flight before the ack keeps running to completion.
+        self.admit = threading.Lock()
+        self.drain_acked_sent = False
+        # Drill/test hook: how long to hold a step after its version load and
+        # before its business call starts.  Lets the drill observe "switched
+        # load, not started" and request a drain in that window.  0 in normal
+        # operation.
+        self.pre_start_delay = 0.0
 
     def request(self, method: str, path: str, body: dict | None = None,
                 timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
@@ -87,6 +108,11 @@ class Dispatcher:
         # (service, version) -> set of instance keys that refused to load it.
         self._rejected: dict[tuple[str, str], set[str]] = {}
         self._rejected_lock = threading.Lock()
+        # Persisted drain state (SQLite) is the source of truth across restarts.
+        # `_drain_gen` changes on every drain/resume/ack; a scheduler that
+        # snapshotted an older value must re-validate before starting a call.
+        self._drain_lock = threading.Lock()
+        self._drain_gen = 0
 
     # -- logging -----------------------------------------------------------
     def log(self, msg: str, **fields: Any) -> None:
@@ -94,6 +120,146 @@ class Dispatcher:
         with self.log_lock:
             print(json.dumps(entry, ensure_ascii=False), flush=True)
 
+
+    # -- drain / admission -------------------------------------------------
+    def _state_row(self, inst: Instance) -> dict[str, Any] | None:
+        return db.get_instance_states(self.db_path).get(inst.key)
+
+    def _drain_generation(self) -> int:
+        """Monotonic counter bumped on every persisted drain/resume change.
+
+        Selection snapshots the generation before it reads instance rows and
+        commits an acknowledgement by moving to the next generation; if the
+        generation changed while a scheduler was choosing, the scheduler's
+        snapshot is stale and the ack wins.
+        """
+        with self._drain_lock:
+            return self._drain_gen
+
+    def _bump_drain_generation(self) -> None:
+        with self._drain_lock:
+            self._drain_gen += 1
+
+    def _instance_rows(self) -> dict[str, dict[str, Any]]:
+        """Read the persisted drain rows (fresh; no cache)."""
+        return db.get_instance_states(self.db_path)
+
+    def _eligible_for_new_call(self, inst: Instance, rows: dict[str, dict[str, Any]],
+                               generation: int) -> bool:
+        """May this instance begin a new call, given a state snapshot?
+
+        The generation check defeats a stale snapshot: any drain request, ack,
+        retirement or resume bumps the counter, so a snapshot taken before such
+        a change is never trusted.  A persisted state other than 'active' --
+        draining, drained -- always refuses new calls.
+        """
+        if generation != self._drain_generation():
+            return False
+        row = rows.get(inst.key)
+        if row is None:
+            return True
+        return row["state"] == "active"
+
+    def _ack_drain_if_possible(self, inst: Instance) -> None:
+        """Tell the operator the instance will take no new work.
+
+        This does not wait for an in-flight call: the operator learns
+        immediately that the instance is out of rotation, while a call that
+        already started is allowed to finish.  Committed under ``inst.admit`` so
+        no scheduler can start a new call after the acknowledgement is visible.
+        """
+        if inst.drain_acked_sent:
+            return
+        with inst.admit:
+            row = self._state_row(inst)
+            if not row or row["state"] == "active" or row["drain_acked_at"] is not None:
+                return
+            token = inst._in_flight
+            try:
+                control.ack_drain(self.db_path, inst.key, in_flight=token)
+            except control.ControlError:
+                return
+            except Exception as exc:
+                self.log("drain_ack_error", instance=inst.key, error=str(exc))
+                return
+            self._bump_drain_generation()
+        inst.drain_acked_sent = True
+        self.log("drain_acked", instance=inst.key, in_flight=token)
+
+    def _instance_by_key(self, key: str) -> Instance:
+        for inst in self.instances:
+            if inst.key == key:
+                return inst
+        raise control.ControlError(f"unknown instance {key!r}", 404)
+
+    def drain_instance(self, key: str) -> dict[str, Any]:
+        """Stop new calls on one instance and acknowledge the operator.
+
+        Persist first, then acknowledge, then (if the instance is idle) record
+        it safe to stop.  The acknowledgement is the promise the operator acts
+        on: after it returns, no new call can begin on the instance.
+        """
+        inst = self._instance_by_key(key)
+        control.request_drain(self.db_path, key)
+        self._ack_drain_if_possible(inst)
+        self._maybe_mark_drained(inst)
+        row = control.instance_states(self.db_path)[key]
+        return {
+            "instance": key,
+            "state": row["state"],
+            "drain_requested_at": row["drain_requested_at"],
+            "drain_acked_at": row["drain_acked_at"],
+            "drained_at": row["drained_at"],
+            "acked": row["drain_acked_at"] is not None,
+            "safe_to_stop": row["state"] == "drained",
+            "in_flight": inst._in_flight,
+            "note": "no new calls start on this instance; in-flight calls finish",
+        }
+
+    def resume_instance(self, key: str) -> dict[str, Any]:
+        inst = self._instance_by_key(key)
+        row = control.resume_instance(self.db_path, key)
+        self._bump_drain_generation()
+        inst.drain_acked_sent = False
+        return {**row, "note": "explicit resume: instance accepts new work again"}
+
+    def _maybe_mark_drained(self, inst: Instance) -> None:
+        """Record 'safe to stop' once the instance has no call in flight.
+
+        Only meaningful after the operator was acknowledged.  Checks both the
+        dispatcher's own token and the instance's /health, so a call that was
+        started outside this dispatcher (e.g. before a restart) also blocks it.
+        """
+        row = self._state_row(inst)
+        if not row or row["state"] != "draining" or row["drain_acked_at"] is None:
+            return
+        if inst._in_flight is not None:
+            return
+        try:
+            if inst.gate.locked():
+                return
+            h = inst.health()
+            # Only report safe to stop when the instance is reachable *and*
+            # reports no call in progress.  An unreachable instance is not
+            # confirmed idle, so it stays 'draining'.
+            if h is None or h.get("busy"):
+                return
+            control.mark_instance_drained(self.db_path, inst.key)
+            self._bump_drain_generation()
+            self.log("drained", instance=inst.key)
+        except Exception as exc:
+            self.log("drain_check_error", instance=inst.key, error=str(exc))
+
+    def _reap_drains(self) -> None:
+        """Maintenance pass: acknowledge requested drains, retire idle ones."""
+        for inst in self.instances:
+            row = self._state_row(inst)
+            if not row or row["state"] == "active":
+                inst.drain_acked_sent = False
+                continue
+            if row["state"] == "draining" and row["drain_acked_at"] is None:
+                self._ack_drain_if_possible(inst)
+            self._maybe_mark_drained(inst)
 
     # -- scheduler ---------------------------------------------------------
     def _claim(self, kind: str) -> dict[str, Any] | None:
@@ -215,21 +381,27 @@ class Dispatcher:
         version = job["accepted_version"]
         inst = self._select_and_attach(service, version)
         if inst is None:
-            self._release_claim(job, kind, "no idle instance")
+            self._release_claim(job, kind, "no admissible instance")
             return False
         return self._execute(job, kind, service, version, inst)
 
     def _select_and_attach(self, service: str, version: str) -> Instance | None:
-        """Under the instance gate, pick an instance that is actually free now.
+        """Pick an instance that may take a new call now, and pin it.
 
-        This is where an executing call pins its instance: the gate is held for
-        the whole load+call, so no other step can swap the version underneath.
+        The persisted drain state is read once; a generation snapshot catches a
+        drain/ack that lands while we are iterating.  The gate is held for the
+        whole load+call so no other step can swap the version underneath an
+        executing call.
         """
+        generation = self._drain_generation()
+        rows = self._instance_rows()
         candidates = [i for i in self.instances if i.service == service]
         with self._rejected_lock:
             rejected = set(self._rejected.get((service, version), set()))
         healthy: list[tuple[Instance, dict]] = []
         for inst in candidates:
+            if not self._eligible_for_new_call(inst, rows, generation):
+                continue
             if inst.key in rejected:
                 continue
             h = inst.health()
@@ -238,12 +410,41 @@ class Dispatcher:
             healthy.append((inst, h))
         healthy.sort(key=lambda pair: 0 if pair[1].get("loaded_version") == version else 1)
         for inst, _ in healthy:
-            if inst.gate.acquire(blocking=False):
-                return inst
+            if not inst.gate.acquire(blocking=False):
+                continue
+            # A drain may have been committed while we were probing.  Re-read
+            # under the gate; the pre-start check in _execute is the final
+            # barrier, so giving back the gate here is safe either way.
+            if not self._eligible_for_new_call(inst, self._instance_rows(),
+                                               generation):
+                inst.gate.release()
+                continue
+            return inst
         return None
+
+    def _is_drained_globally(self, service: str) -> bool:
+        """True when every instance of a service is out of rotation.
+
+        In that case a claim would only churn: no step can start.  Jobs stay
+        pending in SQLite and resume where they left off after an explicit
+        resume or a later dispatcher restart.
+        """
+        generation = self._drain_generation()
+        rows = self._instance_rows()
+        if not [i for i in self.instances if i.service == service]:
+            return False
+        if generation != self._drain_generation():
+            return False
+        return all(not self._eligible_for_new_call(i, rows, generation)
+                   for i in self.instances if i.service == service)
 
     def _execute(self, job: dict, kind: str, service: str, version: str,
                  inst: Instance) -> bool:
+        # The step token is what the operator sees as the in-flight call when a
+        # drain acknowledgement arrives; it is cleared once the call returns, so
+        # an instance that is draining cleanly reports no call and can be
+        # declared safe to stop.
+        token = f"{kind}:{job['id']}"
         try:
             if not self._ensure_version(inst, version):
                 inst.errors += 1
@@ -275,6 +476,52 @@ class Dispatcher:
                 req["fail"] = bool(json.loads(job["payload"]).get("fail_validation", False))
             else:
                 req["fail"] = bool(json.loads(job["payload"]).get("fail_generation", False))
+            # The version is loaded; attach the step to the instance so the
+            # operator can see what is in flight.
+            with inst.admit:
+                generation = self._drain_generation()
+                rows = self._instance_rows()
+                if not self._eligible_for_new_call(inst, rows, generation):
+                    # The version is loaded but the call must not start: put the
+                    # step back to pending so it is re-dispatched, with its
+                    # bound version unchanged, to an admissible instance.
+                    self._release_claim(job, kind, f"drained before start on {inst.key}")
+                    with db.tx(self.db_path) as conn:
+                        db.event(conn, "step_rerouted_before_start", {
+                            "job_id": job["id"], "step": kind,
+                            "instance": inst.key,
+                            "version": version,
+                            "loaded_version": version,
+                        })
+                    self.log("rerouted_before_start", instance=inst.key,
+                             job_id=job["id"], step=kind)
+                    return False
+                inst._in_flight = token
+            if inst.pre_start_delay:
+                time.sleep(inst.pre_start_delay)
+            # Final admission check immediately before the business call
+            # starts.  If a drain was requested or acknowledged in the window
+            # above (version load / test delay), the step is re-routed: it goes
+            # back to pending with its accepted-bound version unchanged and is
+            # picked up by another admissible instance.  A call whose token was
+            # published before the ack is already in flight and keeps running.
+            with inst.admit:
+                generation = self._drain_generation()
+                rows = self._instance_rows()
+                if not self._eligible_for_new_call(inst, rows, generation):
+                    loaded = (inst.health() or {}).get("loaded_version")
+                    inst._in_flight = None
+                    self._release_claim(job, kind, f"drained before start on {inst.key}")
+                    with db.tx(self.db_path) as conn:
+                        db.event(conn, "step_rerouted_before_start", {
+                            "job_id": job["id"], "step": kind,
+                            "instance": inst.key,
+                            "version": version,
+                            "loaded_version": loaded,
+                        })
+                    self.log("rerouted_before_start", instance=inst.key,
+                             job_id=job["id"], step=kind)
+                    return False
             # Count the attempt and record the started/lease only here, at the
             # moment the instance is actually about to execute the call.
             with db.tx(self.db_path) as conn:
@@ -302,7 +549,14 @@ class Dispatcher:
             self._fail(job, kind, f"instance unreachable: {exc}", retryable=True)
             return False
         finally:
+            inst._in_flight = None
             inst.gate.release()
+            # A call that finished after a drain request makes the instance
+            # eligible for retirement; the scheduler's reap pass records it.
+            try:
+                self._maybe_mark_drained(inst)
+            except Exception:
+                pass
 
     def _ensure_version(self, inst: Instance, version: str) -> bool:
         """Ensure the instance holds `version`, reusing an existing load.
@@ -340,8 +594,12 @@ class Dispatcher:
                 # is pinned by an executing call: skip claiming until one frees
                 # up.  (Remote-busy instances are filtered in _select_and_attach.)
                 service = "generator" if kind == "generation" else "validator"
-                if not any(not i.gate.locked() for i in self.instances
-                           if i.service == service):
+                if self._is_drained_globally(service):
+                    continue
+                generation = self._drain_generation()
+                rows = self._instance_rows()
+                if not any(not i.gate.locked() and self._eligible_for_new_call(i, rows, generation)
+                           for i in self.instances if i.service == service):
                     continue
                 try:
                     job = self._claim(kind)
@@ -365,10 +623,27 @@ class Dispatcher:
 
     def start(self) -> None:
         db.rewind_incomplete_steps(self.db_path)
+        # Pick up persisted drain state before the first claim, so a restart
+        # never accidentally re-admits an instance that was drained before it.
+        self._reap_drains()
+        # Drain maintenance runs on its own thread: acknowledgements and
+        # "safe to stop" transitions must happen even while every scheduler
+        # thread is pinned by a slow call on some other instance.
+        reaper = threading.Thread(target=self._drain_loop, name="drain-reaper", daemon=True)
+        reaper.start()
+        self.workers.append(reaper)
         for n in range(self.threads):
             t = threading.Thread(target=self._worker, name=f"sched-{n}", daemon=True)
             t.start()
             self.workers.append(t)
+
+    def _drain_loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                self._reap_drains()
+            except Exception as exc:
+                self.log("drain_reap_error", error=str(exc))
+            self.stop.wait(0.1)
 
     def shutdown(self) -> None:
         self.stop.set()
@@ -378,16 +653,31 @@ class Dispatcher:
     def snapshot(self) -> dict[str, Any]:
         from . import control
         data = control.platform_status(self.db_path)
+        drain_rows = control.instance_states(self.db_path)
+        data["instance_states"] = drain_rows
         data["instances"] = []
         for i in self.instances:
             h = i.health()
+            dr = drain_rows.get(i.key, {})
             data["instances"].append({
                 "instance": i.key,
                 "service": i.service,
                 "port": i.port,
                 "reachable": h is not None,
+                "drain_state": dr.get("state", "active"),
+                "drain_acked": dr.get("drain_acked_at") is not None,
+                "safe_to_stop": dr.get("state") == "drained",
+                "in_flight": i._in_flight,
                 **(h or {"loaded_version": None, "busy": None, "load_count": None, "calls": None}),
             })
+        data["drainable"] = [
+            {"instance": i.key,
+             "state": (drain_rows.get(i.key) or {}).get("state", "active"),
+             "safe_to_stop": (drain_rows.get(i.key) or {}).get("state") == "drained",
+             "in_flight": i._in_flight,
+             "reachable": (i.last_health is not None)}
+            for i in self.instances
+        ]
         with db.read(self.db_path) as conn:
             data["events"] = [dict(r) for r in conn.execute(
                 "SELECT * FROM events ORDER BY id DESC LIMIT 100")]
@@ -405,6 +695,10 @@ ROUTES = [
     ("GET", r"/jobs", "jobs"),
     ("GET", r"/status", "status"),
     ("GET", r"/events", "events"),
+    ("GET", r"/instances", "instances"),
+    ("POST", r"/instances/([\w.-]+)/drain", "instance_drain"),
+    ("POST", r"/instances/([\w.-]+)/resume", "instance_resume"),
+    ("POST", r"/instances/([\w.-]+)/pre-start-delay", "instance_delay"),
     ("POST", r"/release", "release"),
     ("POST", r"/release/(\d+)", "release_action"),
     ("POST", r"/jobs", "accept"),
@@ -465,6 +759,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self._send(200 if job else 404, {"job": job} if job else {"error": "not found"})
             if name == "status":
                 return self._send(200, d.snapshot())
+            if name == "instances":
+                rows = dict(control.instance_states(d.db_path))
+                for inst in d.instances:
+                    h = inst.health()
+                    row = rows.setdefault(inst.key, {})
+                    row.update({
+                        "in_flight": inst._in_flight,
+                        "busy": (h or {}).get("busy"),
+                        "loaded_version": (h or {}).get("loaded_version"),
+                        "reachable": h is not None,
+                    })
+                return self._send(200, {"instances": rows})
             if name == "events":
                 with db.read(d.db_path) as conn:
                     rows = [dict(r) for r in conn.execute(
@@ -481,6 +787,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         d = self.dispatcher
         body = self._body()
         try:
+            if name == "instance_drain":
+                return self._send(202, d.drain_instance(args[0]))
+            if name == "instance_resume":
+                return self._send(200, d.resume_instance(args[0]))
+            if name == "instance_delay":
+                inst = d._instance_by_key(args[0])
+                inst.pre_start_delay = max(0.0, float(body.get("ms", 0)) / 1000.0)
+                return self._send(200, {"instance": args[0],
+                                        "pre_start_delay_ms": int(inst.pre_start_delay * 1000)})
             if name == "release":
                 out = control.start_round(
                     d.db_path,
@@ -545,7 +860,9 @@ def main(argv: list[str] | None = None) -> int:
     with open(args.config, "r", encoding="utf-8") as fh:
         config = json.load(fh)
     db.init_db(args.db, config["entrypoints"])
-    dispatcher = Dispatcher(args.db, build_instances(config), threads=args.threads)
+    instances = build_instances(config)
+    db.init_instance_states(args.db, {i.key: i.service for i in instances})
+    dispatcher = Dispatcher(args.db, instances, threads=args.threads)
     api = make_api(dispatcher, args.api_port)
     dispatcher.start()
     threading.Thread(target=api.serve_forever, kwargs={"poll_interval": 0.05},

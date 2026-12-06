@@ -87,6 +87,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at            REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS instance_states (
+    key               TEXT PRIMARY KEY,
+    service           TEXT NOT NULL,
+    state             TEXT NOT NULL DEFAULT 'active',  -- active|draining|drained
+    drain_requested_at REAL,
+    drain_acked_at    REAL,
+    drained_at        REAL,
+    resumed_at        REAL,
+    updated_at        REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     ts     REAL NOT NULL,
@@ -194,6 +205,33 @@ def json_load(value: str | None, default: Any = None) -> Any:
         return json.loads(value)
     except (ValueError, TypeError):
         return default
+
+
+def init_instance_states(path: str, services: dict[str, str]) -> None:
+    """Create rows for configured instances without disturbing existing drain state.
+
+    Drain/stop semantics are persisted here so a dispatcher restart (or an
+    instance process restart) cannot silently put an operator-drained instance
+    back into rotation.  Only an explicit resume changes a non-active state.
+    """
+    with tx(path) as conn:
+        for key, service in services.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO instance_states(key, service, state, updated_at)"
+                " VALUES (?,?, 'active', ?)",
+                (key, service, now()),
+            )
+            conn.execute(
+                "UPDATE instance_states SET service=? WHERE key=?", (service, key)
+            )
+
+
+def get_instance_states(path: str) -> dict[str, dict[str, Any]]:
+    with read(path) as conn:
+        return {
+            r["key"]: dict(r)
+            for r in conn.execute("SELECT * FROM instance_states ORDER BY key")
+        }
 
 
 def rewind_incomplete_steps(path: str, logger=None) -> dict[str, int]:
